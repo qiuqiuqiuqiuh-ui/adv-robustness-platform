@@ -10,14 +10,10 @@ from torch.nn import functional
 
 from adv_platform.evaluation.schema import EvaluationReport
 from adv_platform.models.resnet_cifar import build_model
-from adv_platform.utils.checkpoint import (
-    Checkpoint,
-    experiment_metadata,
-    load_checkpoint,
-    save_checkpoint,
-)
-from adv_platform.utils.config import resolve_device, resolve_path
+from adv_platform.utils.checkpoint import Checkpoint, experiment_metadata
+from adv_platform.utils.config import resolve_device
 from adv_platform.utils.logging import JsonlLogger
+from adv_platform.utils.resume import CheckpointManager
 from adv_platform.utils.seed import capture_rng_state, seed_everything
 
 
@@ -39,50 +35,54 @@ def _setup(config: dict[str, Any]) -> tuple[nn.Module, torch.device]:
 
 
 def train_smoke(config: dict[str, Any]) -> Path:
-    """Run one supervised optimizer step on synthetic data and save latest.pt."""
-    if config["resume"] is not None:
-        raise ValueError("Training resume is implemented by the stage 2D integration")
+    """Run one supervised update per synthetic epoch and publish latest.pt."""
     model, device = _setup(config)
     images, labels = _batch(config["seed"], config["data"]["batch_size"],
                             config["model"]["num_classes"], device)
     optimizer = torch.optim.SGD(model.parameters(), lr=config["optimizer"]["lr"])
-    model.train()
-    optimizer.zero_grad(set_to_none=True)
-    loss = functional.cross_entropy(model(images), labels)
-    if not torch.isfinite(loss):
-        raise RuntimeError("Smoke training produced a nonfinite loss")
-    loss.backward()
-    optimizer.step()
-
     paths = config["paths"]
-    checkpoint: Checkpoint = {
-        "epoch": 0,
-        "model_state_dict": model.state_dict(),
-        "optimizer_state_dict": optimizer.state_dict(),
-        "scheduler_state_dict": None,
-        "best_robust_acc": None,
-        "rng_state": capture_rng_state(),
-        "metadata": experiment_metadata(config, config["seed"], device),
-    }
-    target = Path(paths["checkpoint_dir"]) / "latest.pt"
-    save_checkpoint(target, checkpoint)
-    JsonlLogger(Path(paths["log_dir"]) / "train.jsonl").log(
-        "smoke_train", train_loss=loss.item(), checkpoint=str(target)
-    )
-    return target
+    manager = CheckpointManager(paths["checkpoint_dir"])
+    resume = manager.restore(config["resume"], model, optimizer)
+    metadata = experiment_metadata(config, config["seed"], device)
+    manager.write_metadata(metadata)
+    logger = JsonlLogger(Path(paths["log_dir"]) / "train.jsonl")
+    model.train()
+    epochs = config["training"]["epochs"]
+    if epochs < 1:
+        raise ValueError("epochs must be positive")
+    for epoch in range(resume.start_epoch, epochs):
+        optimizer.zero_grad(set_to_none=True)
+        loss = functional.cross_entropy(model(images), labels)
+        if not torch.isfinite(loss):
+            raise RuntimeError("Smoke training produced a nonfinite loss")
+        loss.backward()
+        optimizer.step()
+
+        checkpoint: Checkpoint = {
+            "epoch": epoch,
+            "model_state_dict": model.state_dict(),
+            "optimizer_state_dict": optimizer.state_dict(),
+            "scheduler_state_dict": None,
+            "best_robust_acc": resume.best_robust_acc,
+            "rng_state": capture_rng_state(),
+            "metadata": metadata,
+        }
+        manager.save_epoch(checkpoint)
+        logger.log("smoke_train", epoch=epoch, train_loss=loss.item(),
+                   checkpoint=str(manager.latest))
+    return manager.latest
 
 
 def evaluate_smoke(config: dict[str, Any]) -> Path:
     """Load the smoke model and report clean accuracy on a separate synthetic batch."""
     model, device = _setup(config)
     paths = config["paths"]
-    resume = config["resume"]
-    source = (
-        Path(paths["checkpoint_dir"]) / "latest.pt"
-        if resume in (None, "auto")
-        else resolve_path(resume)
-    )
-    checkpoint = load_checkpoint(source)
+    manager = CheckpointManager(paths["checkpoint_dir"])
+    resume = config["resume"] or "auto"
+    loaded = manager.load(resume)
+    if loaded is None:
+        raise FileNotFoundError(f"No smoke checkpoint in {manager.directory}")
+    source, checkpoint = loaded
     model.load_state_dict(checkpoint["model_state_dict"])
     model.eval()
     images, labels = _batch(config["seed"] + 1, config["data"]["batch_size"],
