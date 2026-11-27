@@ -1,0 +1,209 @@
+"""Batch evaluation with bounded-memory calibration and perturbation statistics."""
+
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from time import perf_counter
+from typing import TypedDict
+
+import torch
+from torch import Tensor, nn
+from torch.nn import functional as F
+from torch.utils.data import DataLoader
+
+from adv_platform.attacks.base import BaseAttack
+
+
+class Metrics(TypedDict):
+    """Summary over the selected examples."""
+
+    accuracy: float
+    loss: float
+    confidence: float
+    ece: float
+
+
+class ProbeMetrics(Metrics):
+    """Classification metrics and probe-specific cost and validity."""
+
+    robust_accuracy: float
+    seconds_per_sample: float
+    seconds_per_batch: float
+    peak_cuda_bytes: int | None
+    bounds_valid: bool
+
+
+@dataclass(frozen=True)
+class Probe:
+    """A batch probe with the pixel-space norm and budget to validate."""
+
+    attack: BaseAttack
+    eps: float
+    norm: str = "Linf"
+
+
+@dataclass(frozen=True)
+class Examples:
+    """Small detached CPU sample for evaluating and plotting predictions."""
+
+    clean: Tensor
+    adversarial: Tensor
+    labels: Tensor
+    clean_logits: Tensor
+    adversarial_logits: Tensor
+
+
+@dataclass(frozen=True)
+class Results:
+    """Clean and per-probe statistics with one optional sample visualization."""
+
+    num_samples: int
+    clean: Metrics
+    probes: dict[str, ProbeMetrics]
+    examples: Examples | None
+
+
+class _Accumulator:
+    def __init__(self, bins: int) -> None:
+        self.count = 0
+        self.correct = 0
+        self.confidence = 0.0
+        self.loss = 0.0
+        self.counts = torch.zeros(bins, dtype=torch.float64)
+        self.confidences = torch.zeros_like(self.counts)
+        self.correct_bins = torch.zeros_like(self.counts)
+
+    def update(self, logits: Tensor, labels: Tensor) -> Tensor:
+        """Accumulate counts from [B,K] floating logits and [B] int64 labels."""
+        logits = logits.detach().float()
+        confidence, predictions = logits.softmax(1).max(dim=1)
+        correct = predictions == labels
+        self.count += len(labels)
+        self.correct += correct.sum().item()
+        self.confidence += confidence.sum().item()
+        self.loss += F.cross_entropy(logits, labels, reduction="sum").item()
+
+        confidence = confidence.cpu().double()
+        index = (confidence * len(self.counts)).long().clamp(max=len(self.counts) - 1)
+        self.counts += torch.bincount(index, minlength=len(self.counts))
+        self.confidences.index_add_(0, index, confidence)
+        self.correct_bins.index_add_(0, index, correct.cpu().double())
+        return correct
+
+    def summarize(self) -> Metrics:
+        """Equal-width, top-label ECE is the count-weighted confidence gap."""
+        return {
+            "accuracy": self.correct / self.count,
+            "loss": self.loss / self.count,
+            "confidence": self.confidence / self.count,
+            "ece": (self.confidences - self.correct_bins).abs().sum().item() / self.count,
+        }
+
+
+@dataclass
+class _ProbeStats:
+    classes: _Accumulator
+    robust_correct: int = 0
+    elapsed: float = 0.0
+    batches: int = 0
+    peak_bytes: int | None = None
+    valid: bool = field(default=True)
+
+
+def _apply_probe(
+    probe: Probe, model: nn.Module, images: Tensor, labels: Tensor
+) -> tuple[Tensor, float, int | None]:
+    cuda = images.is_cuda
+    if cuda:
+        torch.cuda.synchronize(images.device)
+        torch.cuda.reset_peak_memory_stats(images.device)
+    start = perf_counter()
+    candidate = probe.attack(model, images, labels).detach()
+    if cuda:
+        torch.cuda.synchronize(images.device)
+    elapsed = perf_counter() - start
+    peak = torch.cuda.max_memory_allocated(images.device) if cuda else None
+    if (candidate.shape, candidate.dtype, candidate.device) != (
+        images.shape, images.dtype, images.device,
+    ):
+        raise ValueError("Probe must return the input device, dtype, and shape")
+    if not torch.isfinite(candidate).all():
+        raise ValueError("Probe returned nonfinite pixels")
+    return candidate, elapsed, peak
+
+
+def _inside_bounds(probe: Probe, images: Tensor, candidate: Tensor) -> bool:
+    if probe.norm not in ("Linf", "L2"):
+        raise ValueError("Probe norm must be Linf or L2")
+    distance = torch.linalg.vector_norm(
+        (candidate.float() - images.float()).flatten(1),
+        ord=torch.inf if probe.norm == "Linf" else 2,
+        dim=1,
+    )
+    return bool(
+        torch.all((candidate >= 0) & (candidate <= 1))
+        and torch.all(distance <= probe.eps + (1e-6 if probe.norm == "Linf" else 1e-5))
+    )
+
+
+def evaluate_model(
+    model: nn.Module,
+    loader: DataLoader,
+    probes: Mapping[str, Probe],
+    *,
+    device: torch.device,
+    max_samples: int | None = None,
+    ece_bins: int = 15,
+    example_probe: str | None = None,
+    example_count: int = 4,
+) -> Results:
+    """Evaluate [B,C,H,W] pixels and [B] labels using paired, identical batches."""
+    if max_samples is not None and max_samples < 1:
+        raise ValueError("max_samples must be positive")
+    if ece_bins < 1 or example_count < 1:
+        raise ValueError("ece_bins and example_count must be positive")
+    clean = _Accumulator(ece_bins)
+    observed = {name: _ProbeStats(_Accumulator(ece_bins)) for name in probes}
+    examples = None
+
+    with BaseAttack.attack_context(model):
+        for images, labels in loader:
+            if max_samples is not None:
+                remaining = max_samples - clean.count
+                images, labels = images[:remaining], labels[:remaining]
+            images, labels = images.to(device), labels.to(device)
+            with torch.no_grad():
+                logits_clean = model(images)
+                clean_correct = clean.update(logits_clean, labels)
+            for name, probe in probes.items():
+                adversarial, elapsed, peak = _apply_probe(probe, model, images, labels)
+                stats = observed[name]
+                with torch.no_grad():
+                    logits_adv = model(adversarial)
+                    correct = stats.classes.update(logits_adv, labels)
+                    stats.robust_correct += (correct & clean_correct).sum().item()
+                    stats.valid &= _inside_bounds(probe, images, adversarial)
+                stats.elapsed += elapsed
+                stats.batches += 1
+                if peak is not None:
+                    stats.peak_bytes = max(stats.peak_bytes or 0, peak)
+                if name == example_probe and examples is None:
+                    examples = Examples(*(
+                        tensor[:example_count].detach().cpu().clone()
+                        for tensor in (images, adversarial, labels, logits_clean, logits_adv)
+                    ))
+            if max_samples is not None and clean.count >= max_samples:
+                break
+    if not clean.count:
+        raise ValueError("Evaluation loader is empty")
+    probe_metrics: dict[str, ProbeMetrics] = {
+        name: {
+            **stats.classes.summarize(),
+            "robust_accuracy": stats.robust_correct / clean.count,
+            "seconds_per_sample": stats.elapsed / clean.count,
+            "seconds_per_batch": stats.elapsed / stats.batches,
+            "peak_cuda_bytes": stats.peak_bytes,
+            "bounds_valid": stats.valid,
+        }
+        for name, stats in observed.items()
+    }
+    return Results(clean.count, clean.summarize(), probe_metrics, examples)

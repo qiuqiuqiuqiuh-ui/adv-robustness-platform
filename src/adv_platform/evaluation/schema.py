@@ -2,6 +2,7 @@
 
 from typing import Literal, TypedDict
 
+from adv_platform.evaluation.evaluator import Metrics, ProbeMetrics
 from adv_platform.utils.checkpoint import ExperimentMetadata
 
 
@@ -19,7 +20,12 @@ class SanityCheckResult(TypedDict):
     detail: str
 
 
-class EvaluationReport(TypedDict):
+class _OptionalMetrics(TypedDict, total=False):
+    clean_metrics: Metrics
+    probe_metrics: dict[str, ProbeMetrics]
+
+
+class EvaluationReport(_OptionalMetrics):
     """Per-run report of measured accuracies in [0, 1] and experiment metadata."""
 
     clean_acc: float

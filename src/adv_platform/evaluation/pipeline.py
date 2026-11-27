@@ -1,0 +1,139 @@
+"""Evaluation entry point for independent CIFAR-10 benchmark data."""
+
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import torch
+from torch.utils.data import DataLoader
+from torchvision import datasets, transforms
+
+from adv_platform.attacks.base import BaseAttack
+from adv_platform.evaluation.evaluator import Probe, evaluate_model
+from adv_platform.evaluation.plotting import plot_examples, plot_robustness_curves
+from adv_platform.evaluation.reporting import write_report
+from adv_platform.evaluation.sanity_checks import run_sanity_checks
+from adv_platform.evaluation.schema import EvaluationReport
+from adv_platform.models.resnet_cifar import build_model
+from adv_platform.utils.checkpoint import experiment_metadata, load_checkpoint
+from adv_platform.utils.config import resolve_device, resolve_path
+from adv_platform.utils.logging import JsonlLogger
+from adv_platform.utils.seed import seed_everything
+
+AttackFactory = Callable[[dict[str, Any]], BaseAttack]
+_DEFAULT_SWEEP = (0, 2 / 255, 4 / 255, 8 / 255, 12 / 255, 16 / 255)
+
+
+def _build_probes(
+    evaluation: dict[str, Any], attack_factory: AttackFactory, seed: int
+) -> tuple[dict[str, Probe], list[str], dict[float, str]]:
+    eps = float(evaluation.get("eps", 8 / 255))
+    alpha = float(evaluation.get("alpha", 2 / 255))
+
+    def fgsm(budget: float) -> Probe:
+        return Probe(attack_factory({"name": "fgsm", "eps": budget}), budget)
+
+    def pgd(budget: float, step_size: float = alpha) -> Probe:
+        return Probe(attack_factory({
+            "name": "pgd", "eps": budget, "alpha": step_size, "steps": 20,
+            "norm": "Linf", "random_start": True,
+            "restarts": evaluation.get("restarts", 1),
+        }), budget)
+
+    probes = {"fgsm": fgsm(eps), "pgd20": pgd(eps)}
+    benchmark = list(probes)
+    if evaluation.get("autoattack", False):
+        probes["autoattack"] = Probe(attack_factory({
+            "name": "autoattack", "eps": eps, "norm": "Linf", "seed": seed,
+            "batch_size": evaluation.get("autoattack_batch_size", 128),
+        }), eps)
+        benchmark.append("autoattack")
+    sweep = {}
+    for budget in sorted(set(map(float, evaluation.get("epsilon_sweep", _DEFAULT_SWEEP)))):
+        key = "pgd20" if budget == eps else f"sweep_{len(sweep)}"
+        if key not in probes:
+            probes[key] = pgd(budget)
+        sweep[budget] = key
+    large_budget = evaluation.get("large_eps", 0.5)
+    if large_budget is not None:
+        budget = float(large_budget)
+        probes["large_budget"] = pgd(budget, max(alpha, budget / 8))
+    return probes, benchmark, sweep
+
+
+def _load_test(config: dict[str, Any]) -> DataLoader:
+    data = config["data"]
+    test = datasets.CIFAR10(
+        config["paths"]["data_dir"], train=False, transform=transforms.ToTensor(),
+        download=data.get("download", False),
+    )
+    return DataLoader(
+        test, batch_size=data["batch_size"], num_workers=data.get("num_workers", 0),
+        generator=torch.Generator().manual_seed(config["seed"] + 2),
+    )
+
+
+def run_evaluation(
+    config: dict[str, Any],
+    *,
+    max_samples: int | None = None,
+    attack_factory: AttackFactory | None = None,
+) -> Path:
+    """Evaluate exactly the configured test examples and write report artifacts."""
+    if attack_factory is None:
+        try:
+            from adv_platform.attacks import build_attack
+        except ImportError as exc:
+            raise RuntimeError("Full evaluation requires the stage 2A attack factory") from exc
+        attack_factory = build_attack
+    seed = config["seed"]
+    seed_everything(seed)
+    device = resolve_device(config["device"])
+    paths = config["paths"]
+    evaluation = config.get("evaluation", {})
+    if max_samples is not None:
+        evaluation = {**evaluation, "max_samples": max_samples}
+        config = {**config, "evaluation": evaluation}
+    source = Path(paths["checkpoint_dir"]) / "best_robust.pt"
+    resume = config["resume"]
+    if resume == "auto":
+        source = Path(paths["checkpoint_dir"]) / "latest.pt"
+    elif resume is not None:
+        source = resolve_path(resume)
+    model = build_model(**config["model"]).to(device)
+    state = load_checkpoint(source)
+    model.load_state_dict(state["model_state_dict"])
+    probes, benchmark, sweep = _build_probes(evaluation, attack_factory, seed)
+    results = evaluate_model(
+        model, _load_test(config), probes, device=device, max_samples=evaluation.get("max_samples"),
+        ece_bins=evaluation.get("ece_bins", 15), example_probe="pgd20",
+    )
+    curve = [
+        {"epsilon": budget, "robust_acc": results.probes[key]["robust_accuracy"]}
+        for budget, key in sweep.items()
+    ]
+    metadata = experiment_metadata(config, seed, device)
+    report: EvaluationReport = {
+        "clean_acc": results.clean["accuracy"],
+        "robust_acc": {name: results.probes[name]["robust_accuracy"] for name in benchmark},
+        "epsilon_curves": {"pgd20": curve},
+        "sanity_checks": run_sanity_checks(
+            results, curve, num_classes=config["model"]["num_classes"]
+        ),
+        "num_samples": results.num_samples,
+        "checkpoint": str(source),
+        "metadata": metadata,
+        "clean_metrics": results.clean,
+        "probe_metrics": results.probes,
+    }
+    report_dir = Path(paths["report_dir"])
+    report_path = write_report(report_dir, report, results)
+    if curve:
+        plot_robustness_curves(report_dir / "robustness_curves.png", report["epsilon_curves"])
+    if results.examples is not None:
+        plot_examples(report_dir / "adversarial_examples.png", results.examples)
+    JsonlLogger(Path(paths["log_dir"]) / "evaluate.jsonl").log(
+        "evaluation", report=str(report_path), num_samples=results.num_samples,
+        clean_acc=report["clean_acc"], robust_acc=report["robust_acc"],
+    )
+    return report_path
