@@ -1,0 +1,17 @@
+smoke: true
+device: cpu
+seed: 42
+model:
+  name: resnet18_cifar
+  num_classes: 10
+  normalized: true
+data:
+  batch_size: 4
+  num_workers: 0
+training:
+  method: erm
+  epochs: 1
+  cpu_threads: 1
+optimizer:
+  name: sgd
+  lr: 0.01

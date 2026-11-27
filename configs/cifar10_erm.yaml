@@ -1,0 +1,26 @@
+smoke: false
+device: auto
+seed: 42
+model:
+  name: resnet18_cifar
+  num_classes: 10
+  normalized: true
+data:
+  batch_size: 128
+  num_workers: 2
+  val_size: 5000
+  augment: true
+  download: false
+training:
+  method: erm
+  epochs: 100
+  use_amp: true
+optimizer:
+  name: sgd
+  lr: 0.1
+  momentum: 0.9
+  weight_decay: 0.0005
+scheduler:
+  name: cosine
+evaluation:
+  eps: 0.03137254901960784

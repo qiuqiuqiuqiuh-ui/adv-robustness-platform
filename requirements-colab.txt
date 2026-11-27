@@ -1,0 +1,3 @@
+# Colab provides the matched CUDA builds of torch and torchvision.
+numpy>=1.24
+PyYAML>=6,<7
