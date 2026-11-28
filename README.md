@@ -1,14 +1,16 @@
 # 深度学习模型对抗鲁棒性评测与防御平台
 
-面向 CIFAR-10 图像分类的可复现实验平台。阶段 1 提供 CIFAR ResNet-18、原始像素 DataLoader、训练和评测接口、Checkpoint 与 CI。CPU 烟雾流程使用合成图像验证参数更新、模型保存与重载、JSON 指标和日志。
+本项目评测 CIFAR-10 图像分类模型在原始像素扰动下的表现。支持 Standard ERM、PGD-AT、TRADES，提供 FGSM、PGD-20 和 AutoAttack 基准、断点续训、实验报告和跨模型汇总。
 
 ```mermaid
 flowchart LR
     D["CIFAR-10 · [0, 1]"] --> M["NormalizedModel → ResNet-18"]
     M --> T["Train / Val"]
-    T --> C["Checkpoint"]
+    T --> C["Checkpoint · latest / best"]
+    C -->|Resume| T
     C --> E["Test / Evaluation"]
-    E --> R["JSON / JSONL"]
+    E --> R["各模型报告"]
+    R --> A["比较表与退化曲线"]
 ```
 
 ## 本地验证
@@ -40,6 +42,35 @@ $projectPython = ".\.venv\Scripts\python.exe"
 | `utils/checkpoint.py` | Checkpoint 保存已完成的 epoch、模型/优化器/调度器状态、可选 scaler、验证集最佳鲁棒准确率、随机状态与元数据。基础 I/O 使用同目录临时文件与原子替换，文件读取使用 weights-only 模式。 |
 | `scripts/` | 两个 CLI 共享 `--config`、`--data-dir`、`--checkpoint-dir`、`--log-dir`、`--report-dir`、`--resume`、`--device`、`--seed`。CLI 覆盖 YAML，路径相对于命令的工作目录。烟雾评测默认加载 `latest.pt`，也可用 `--resume` 指定文件。 |
 
+## Colab 正式基准
+
+在 Colab 打开 [colab_runner.ipynb](notebooks/colab_runner.ipynb)，选择 GPU，并授予该 Notebook 读取只读的 `GITHUB_TOKEN`。三次运行使用同一个 `COMMIT_SHA` 和各自的 `EXP_ID`。依次完成 ERM、PGD-AT 和 TRADES。
+
+| 方法 | `CONFIG` | `EXP_ID` | 最终评测权重 |
+| --- | --- | --- | --- |
+| Standard ERM | `configs/cifar10_erm.yaml` | `cifar10_erm` | `best_clean.pt` |
+| PGD-AT | `configs/cifar10_pgd_at.yaml` | `cifar10_pgd_at` | `best_robust.pt` |
+| TRADES | `configs/cifar10_trades.yaml` | `cifar10_trades` | `best_robust.pt` |
+
+三个配置使用 100 epochs、batch size 128、SGD（学习率 0.1，momentum 0.9，weight decay 5e-4）和 cosine 调度。对抗训练使用像素空间 L∞ 预算 `8/255`、步长 `2/255`、10 步，TRADES 使用 `beta = 6.0`。Colab 安装固定提交的 AutoAttack 并复用运行时 PyTorch 和 CUDA。
+
+从上到下执行 Notebook。训练通过 `--resume auto` 在同一个 `EXP_ID` 下续训。评测时保留 `EVAL_CHECKPOINT = ""` 以按方法选模。可先用 `MAX_SAMPLES = 1000` 检查评测链路，正式表格使用 `MAX_SAMPLES = None` 的完整 10,000 张测试图像。
+
+三份报告齐备后，将 Drive 的 `reports/` 目录路径传给汇总 CLI。以下命令从仓库根目录执行。Colab 的 Drive 路径为 `/content/drive/MyDrive/adv-robustness-exp/reports`。
+
+```powershell
+python "scripts/aggregate_results.py" --reports-dir "reports" --output-dir "outputs/cifar10-benchmark" --expected-samples 10000
+```
+
+汇总脚本核对样本数、提交、随机种子、攻击预算和 epsilon 网格，生成 `comparison_table.md`、`comparison_table.csv` 和 300 DPI 的 `robustness_curves.png`。发布结果时将表格和图与对应提交及三个实验目录一起记录。
+
+## 科研与复现约束
+
+- 训练和评测都接收 `[0, 1]` 像素。归一化在模型内部执行，扰动预算在像素空间定义。
+- 训练集和验证集来自 CIFAR-10 训练划分。根据验证数据选模，官方测试集只用于最终评测。
+- 评测覆盖扰动合规和梯度掩蔽诊断。鲁棒准确率要求原图及扰动图均分类正确。报告记录已使用的样本数、参数、提交与设备。
+- 每轮持久化原子 checkpoint，保留最新可读历史备份。恢复模型、优化器、调度器、AMP scaler 和随机状态后从上次完成的 epoch 继续。
+
 ## 目录
 
 - `src/adv_platform/` 维护模型、数据、训练与评测契约及工具。
@@ -49,7 +80,7 @@ $projectPython = ".\.venv\Scripts\python.exe"
 
 ## CIFAR-10 基准结果
 
-以下位置留待真实测试集评测。采用 `ε = 8/255` 的 L∞ 像素空间预算。
+等待三组正式实验完成。此表将在核验报告后更新。采用 `ε = 8/255` 的 L∞ 像素空间预算。
 
 | 方法 | Clean | FGSM | PGD-20 | AutoAttack |
 | --- | ---: | ---: | ---: | ---: |

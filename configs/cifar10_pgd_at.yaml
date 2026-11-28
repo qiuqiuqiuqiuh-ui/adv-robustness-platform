@@ -32,3 +32,6 @@ scheduler:
   name: cosine
 evaluation:
   eps: 0.03137254901960784
+  alpha: 0.00784313725490196
+  autoattack: true
+  autoattack_batch_size: 128
