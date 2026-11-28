@@ -1,13 +1,16 @@
 import json
 import math
+import runpy
+import sys
 from pathlib import Path
 
 import pytest
 import torch
+import yaml
 from torch import Tensor, nn
 from torch.utils.data import DataLoader, TensorDataset
 
-from adv_platform.attacks.base import BaseAttack
+from adv_platform.attacks import PGD, BaseAttack
 from adv_platform.defenses import training
 from adv_platform.defenses.trainers import Trainer, trades_kl
 from adv_platform.models.normalization import NormalizedModel
@@ -102,7 +105,7 @@ def test_validation_robust_accuracy_selects_checkpoint(tmp_path: Path, monkeypat
         "seed": 11, "device": "cpu", "resume": None,
         "paths": {key: str(tmp_path) for key in ("data_dir", "checkpoint_dir", "log_dir")},
         "data": {}, "model": {}, "optimizer": {"lr": .1},
-        "training": {"method": "erm", "epochs": 2},
+        "training": {"method": "pgd_at", "epochs": 2, "attack": {}},
     }
     training.run_training(config, attack_factory=lambda cfg: MockProbe())
     winner = load_checkpoint(tmp_path / "best_robust.pt")
@@ -114,3 +117,151 @@ def test_validation_robust_accuracy_selects_checkpoint(tmp_path: Path, monkeypat
         for line in (tmp_path / "train.jsonl").read_text(encoding="utf-8").splitlines()
     ]
     assert [record["val_robust_acc"] for record in records] == [.6, .4]
+
+
+def test_near_neighbor_trades_kl_keeps_gradient() -> None:
+    gen = torch.Generator().manual_seed(7)
+    for _ in range(32):
+        clean = torch.randn(8, 10, generator=gen)
+        adv = (clean + 1e-4 * torch.randn(8, 10, generator=gen)).requires_grad_()
+        old_unclamped = nn.functional.kl_div(
+            adv.log_softmax(1), clean.softmax(1), reduction="batchmean"
+        )
+        if old_unclamped.item() < 0:
+            break
+    else:
+        pytest.fail("The fixture did not exercise negative rounding of FP32 KL")
+
+    expected = adv.detach().softmax(1) - clean.softmax(1)
+    for reduction, scale in (("batchmean", len(clean)), ("sum", 1)):
+        loss = trades_kl(adv, clean, reduction=reduction)
+        gradient, = torch.autograd.grad(loss, adv)
+        assert torch.count_nonzero(gradient) > 0
+        torch.testing.assert_close(gradient, expected / scale, rtol=0.02, atol=1e-7 / scale)
+
+
+def test_erm_selects_clean_winner_with_no_validation_attack(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(training, "build_cifar10_train_val_loaders", lambda *a, **k: _loaders())
+    monkeypatch.setattr(
+        training, "build_model",
+        lambda **k: NormalizedModel(ModeRecorder(), (0.5,) * 3, (0.25,) * 3),
+    )
+
+    def unexpected_attack(_):
+        pytest.fail("Default ERM constructed a validation attack")
+
+    def improved_clean(self, epoch):
+        assert self.validation_attack is None
+        _, robust = self._validate()
+        assert robust is None
+        return dict(train_loss=.5, train_acc=.5, val_clean_acc=[.4, .9][epoch],
+                    val_robust_acc=robust)
+
+    monkeypatch.setattr(Trainer, "train_epoch", improved_clean)
+    config = {
+        "seed": 11, "device": "cpu", "resume": None,
+        "paths": {key: str(tmp_path) for key in ("data_dir", "checkpoint_dir", "log_dir")},
+        "data": {}, "model": {}, "optimizer": {"lr": .1},
+        "training": {"method": "erm", "epochs": 2},
+    }
+    training.run_training(config, attack_factory=unexpected_attack)
+    winner = load_checkpoint(tmp_path / "best_clean.pt")
+    assert winner["epoch"] == 1 and winner["best_clean_acc"] == .9
+    assert not (tmp_path / "best_robust.pt").exists()
+
+
+def test_trades_zero_budget_does_not_call_model() -> None:
+    backbone = ModeRecorder()
+    model = NormalizedModel(backbone, (0.5,) * 3, (0.25,) * 3)
+    train, val = _loaders()
+    trainer = Trainer(
+        model, train, val, torch.optim.SGD(model.parameters(), lr=.01), None,
+        {"seed": 5, "training": {
+            "method": "trades", "beta": 6, "attack": {"eps": 0, "alpha": .01, "steps": 2},
+        }},
+    )
+    pixels, _ = next(iter(train))
+    output = trainer._trades_examples(pixels.requires_grad_())
+    assert torch.equal(output, pixels)
+    assert not output.requires_grad and output.data_ptr() != pixels.data_ptr()
+    assert backbone.modes == []
+
+
+def test_nonfinite_non_amp_loss_stops_before_optimizer(monkeypatch) -> None:
+    model = NormalizedModel(ModeRecorder(), (0.5,) * 3, (0.25,) * 3)
+    train, val = _loaders()
+    optimizer = torch.optim.SGD(model.parameters(), lr=.01)
+    trainer = Trainer(
+        model, train, val, optimizer, None,
+        {"seed": 5, "training": {"method": "erm", "use_amp": False}},
+    )
+    monkeypatch.setattr(nn.functional, "cross_entropy", lambda logits, labels: logits.sum() * math.nan)
+    monkeypatch.setattr(optimizer, "step", lambda: pytest.fail("Nonfinite loss reached step()"))
+    with pytest.raises(RuntimeError, match="Nonfinite erm training loss"):
+        trainer.train_epoch(0)
+
+
+def test_train_cli_real_pgd_and_resume_match_uninterrupted(tmp_path: Path, monkeypatch) -> None:
+    def loaders(data_dir, *, seed):
+        train, val = _loaders()
+        return (
+            DataLoader(train.dataset, batch_size=4, shuffle=True,
+                       generator=torch.Generator().manual_seed(seed)),
+            DataLoader(val.dataset, batch_size=4,
+                       generator=torch.Generator().manual_seed(seed + 1)),
+        )
+
+    monkeypatch.setattr(training, "build_cifar10_train_val_loaders", loaders)
+    monkeypatch.setattr(
+        training, "build_model",
+        lambda **k: NormalizedModel(ModeRecorder(), (0.5,) * 3, (0.25,) * 3),
+    )
+    pgd_steps = []
+    real_generate = PGD.generate
+
+    def observed_generate(self, model, images, labels):
+        assert not model.training
+        output = real_generate(self, model, images, labels)
+        assert (output - images).abs().max().item() <= self.eps + 1e-6
+        pgd_steps.append(not torch.equal(output, images))
+        return output
+
+    monkeypatch.setattr(PGD, "generate", observed_generate)
+    config = {
+        "seed": 11, "device": "cpu", "data": {}, "model": {},
+        "optimizer": {"name": "sgd", "lr": .08, "momentum": .9},
+        "scheduler": {"name": "multistep", "milestones": [1], "gamma": .5},
+        "training": {
+            "method": "pgd_at", "use_amp": False,
+            "attack": {"name": "pgd", "eps": .08, "alpha": .03, "steps": 2},
+        },
+        "evaluation": {"validation_attack": {
+            "name": "pgd", "eps": .08, "alpha": .03, "steps": 2,
+        }},
+    }
+
+    def run(directory, epochs):
+        directory.mkdir(exist_ok=True)
+        config["training"]["epochs"] = epochs
+        cfg_path = directory / "config.yaml"
+        cfg_path.write_text(yaml.safe_dump(config), encoding="utf-8")
+        monkeypatch.setattr(sys, "argv", [
+            "scripts/train.py", "--config", str(cfg_path), "--resume", "auto",
+            "--checkpoint-dir", str(directory), "--log-dir", str(directory),
+        ])
+        runpy.run_path("scripts/train.py", run_name="__main__")
+        return load_checkpoint(directory / "latest.pt")
+
+    split = tmp_path / "resumed run"
+    assert run(split, 1)["epoch"] == 0
+    resumed = run(split, 2)
+    continuous = run(tmp_path / "continuous run", 2)
+    assert load_checkpoint(split / "latest_prev.pt")["epoch"] == 0
+    assert (split / "best_robust.pt").is_file()
+    assert resumed["epoch"] == continuous["epoch"] == 1
+    assert resumed["scheduler_state_dict"] == continuous["scheduler_state_dict"]
+    for key in ("model_state_dict", "optimizer_state_dict", "loader_rng_state"):
+        torch.testing.assert_close(resumed[key], continuous[key], rtol=0, atol=0)
+    records = [json.loads(line) for line in (split / "train.jsonl").read_text().splitlines()]
+    assert [record["epoch"] for record in records] == [0, 1]
+    assert len(pgd_steps) == 16 and any(pgd_steps)

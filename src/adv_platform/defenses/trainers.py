@@ -1,7 +1,7 @@
 """ERM, PGD adversarial training, and TRADES for image classifiers."""
 
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, Literal
 
 import torch
 from torch import Tensor
@@ -15,13 +15,19 @@ from adv_platform.defenses.base import BaseDefense, EpochMetrics
 from adv_platform.models.normalization import NormalizedModel
 
 
-def trades_kl(logits_adv: Tensor, logits_clean: Tensor) -> Tensor:
-    """Compute mean KL(clean || adversarial) from floating-point [B, K] logits."""
+def trades_kl(
+    logits_adv: Tensor, logits_clean: Tensor, *, reduction: Literal["batchmean", "sum"] = "batchmean"
+) -> Tensor:
+    """Compute KL(clean || adversarial) from floating-point [B, K] logits."""
+    dtype = torch.promote_types(logits_adv.dtype, logits_clean.dtype)
+    if dtype in (torch.float16, torch.bfloat16):
+        dtype = torch.float32
     return F.kl_div(
-        logits_adv.float().log_softmax(dim=1),
-        logits_clean.float().softmax(dim=1),
-        reduction="batchmean",
-    ).clamp_min(0)
+        logits_adv.log_softmax(dim=1, dtype=dtype),
+        logits_clean.log_softmax(dim=1, dtype=dtype),
+        reduction=reduction,
+        log_target=True,
+    )
 
 
 class Trainer(BaseDefense):
@@ -36,7 +42,7 @@ class Trainer(BaseDefense):
         scheduler: LRScheduler | None,
         config: Mapping[str, Any],
         *,
-        validation_attack: BaseAttack,
+        validation_attack: BaseAttack | None = None,
         training_attack: BaseAttack | None = None,
     ) -> None:
         super().__init__(model, train_loader, val_loader, optimizer, scheduler, config)
@@ -70,6 +76,8 @@ class Trainer(BaseDefense):
     def _trades_examples(self, images: Tensor) -> Tensor:
         """Maximize detached clean-to-perturbed KL in [0, 1] with [B,C,H,W] floats."""
         origin = images.detach()
+        if self.eps == 0:
+            return origin.clone()
         with BaseAttack.attack_context(self.model):
             with torch.no_grad():
                 clean_logits = self.model(origin)
@@ -77,7 +85,7 @@ class Trainer(BaseDefense):
                 perturbed = (origin + delta).clamp(0, 1)
             for _ in range(self.steps):
                 perturbed = perturbed.detach().requires_grad_(True)
-                objective = trades_kl(self.model(perturbed), clean_logits)
+                objective = trades_kl(self.model(perturbed), clean_logits, reduction="sum")
                 gradient, = torch.autograd.grad(objective, perturbed)
                 with torch.no_grad():
                     delta = (perturbed - origin + self.alpha * gradient.sign()).clamp(
@@ -113,6 +121,8 @@ class Trainer(BaseDefense):
                 loss = loss + self.beta * trades_kl(self.model(adversarial), logits)
 
         if self.scaler is None:
+            if not torch.isfinite(loss):
+                raise RuntimeError(f"Nonfinite {self.method} training loss")
             loss.backward()
         else:
             self.scaler.scale(loss).backward()
@@ -127,8 +137,8 @@ class Trainer(BaseDefense):
             self.scaler.update()
         return loss.item(), (logits.detach().argmax(dim=1) == labels).sum().item()
 
-    def _validate(self) -> tuple[float, float]:
-        """Measure clean and robust correct predictions with the same probe RNG each epoch."""
+    def _validate(self) -> tuple[float, float | None]:
+        """Measure clean accuracy and optionally robust accuracy with a fixed probe seed."""
         clean_correct = robust_correct = total = 0
         cuda_devices = []
         if self.device.type == "cuda":
@@ -142,16 +152,19 @@ class Trainer(BaseDefense):
                     torch.cuda.manual_seed(validation_seed)
             for images, labels in self.val_loader:
                 images, labels = images.to(self.device), labels.to(self.device)
-                adversarial = self.validation_attack(self.model, images, labels)
                 with torch.no_grad():
                     clean = self.model(images).argmax(dim=1) == labels
-                    robust = (self.model(adversarial).argmax(dim=1) == labels) & clean
                 total += len(labels)
                 clean_correct += clean.sum().item()
-                robust_correct += robust.sum().item()
+                if self.validation_attack is not None:
+                    adversarial = self.validation_attack(self.model, images, labels)
+                    with torch.no_grad():
+                        robust = (self.model(adversarial).argmax(dim=1) == labels) & clean
+                    robust_correct += robust.sum().item()
         if total == 0:
             raise ValueError("Validation loader is empty")
-        return clean_correct / total, robust_correct / total
+        robust_acc = robust_correct / total if self.validation_attack is not None else None
+        return clean_correct / total, robust_acc
 
     def train_epoch(self, epoch: int) -> EpochMetrics:
         """Train one epoch, select on validation, and step an optional epoch scheduler."""

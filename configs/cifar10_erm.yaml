@@ -13,6 +13,8 @@ data:
   download: false
 training:
   method: erm
+  # Select best_clean.pt on the validation split. Robust validation is optional.
+  validate_robust: false
   epochs: 100
   use_amp: true
 optimizer:
