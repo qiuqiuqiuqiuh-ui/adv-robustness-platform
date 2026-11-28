@@ -8,16 +8,17 @@ import torch
 from torch.utils.data import DataLoader
 from torchvision import datasets, transforms
 
-from adv_platform.attacks.base import BaseAttack
+from adv_platform.attacks import BaseAttack, build_attack
 from adv_platform.evaluation.evaluator import Probe, evaluate_model
 from adv_platform.evaluation.plotting import plot_examples, plot_robustness_curves
 from adv_platform.evaluation.reporting import write_report
 from adv_platform.evaluation.sanity_checks import run_sanity_checks
 from adv_platform.evaluation.schema import EvaluationReport
 from adv_platform.models.resnet_cifar import build_model
-from adv_platform.utils.checkpoint import experiment_metadata, load_checkpoint
-from adv_platform.utils.config import resolve_device, resolve_path
+from adv_platform.utils.checkpoint import experiment_metadata
+from adv_platform.utils.config import resolve_device
 from adv_platform.utils.logging import JsonlLogger
+from adv_platform.utils.resume import CheckpointManager
 from adv_platform.utils.seed import seed_everything
 
 AttackFactory = Callable[[dict[str, Any]], BaseAttack]
@@ -50,15 +51,18 @@ def _build_probes(
         benchmark.append("autoattack")
     sweep = {}
     for budget in sorted(set(map(float, evaluation.get("epsilon_sweep", _DEFAULT_SWEEP)))):
-        key = "pgd20" if budget == eps else f"sweep_{len(sweep)}"
-        if key not in probes:
+        # Reuse the baseline for its exact value or its five-decimal YAML spelling.
+        if budget == eps or (budget > 0 and budget == round(eps, 5)):
+            sweep[eps] = "pgd20"
+        else:
+            key = f"sweep_{budget:.17g}"
             probes[key] = pgd(budget)
-        sweep[budget] = key
+            sweep[budget] = key
     large_budget = evaluation.get("large_eps", 0.5)
     if large_budget is not None:
         budget = float(large_budget)
         probes["large_budget"] = pgd(budget, max(alpha, budget / 8))
-    return probes, benchmark, sweep
+    return probes, benchmark, dict(sorted(sweep.items()))
 
 
 def _load_test(config: dict[str, Any]) -> DataLoader:
@@ -80,11 +84,9 @@ def run_evaluation(
     attack_factory: AttackFactory | None = None,
 ) -> Path:
     """Evaluate exactly the configured test examples and write report artifacts."""
+    if not config["model"].get("normalized", True):
+        raise ValueError("Evaluation requires a normalized model")
     if attack_factory is None:
-        try:
-            from adv_platform.attacks import build_attack
-        except ImportError as exc:
-            raise RuntimeError("Full evaluation requires the stage 2A attack factory") from exc
         attack_factory = build_attack
     seed = config["seed"]
     seed_everything(seed)
@@ -94,19 +96,21 @@ def run_evaluation(
     if max_samples is not None:
         evaluation = {**evaluation, "max_samples": max_samples}
         config = {**config, "evaluation": evaluation}
-    source = Path(paths["checkpoint_dir"]) / "best_robust.pt"
+    manager = CheckpointManager(paths["checkpoint_dir"])
     resume = config["resume"]
-    if resume == "auto":
-        source = Path(paths["checkpoint_dir"]) / "latest.pt"
-    elif resume is not None:
-        source = resolve_path(resume)
+    if resume is None:
+        method = config.get("training", {}).get("method")
+        resume = manager.best_clean if method == "erm" else manager.best
+    loaded = manager.load(resume)
+    if loaded is None:
+        raise FileNotFoundError(f"No latest checkpoint in {manager.directory}")
+    source, state = loaded
     model = build_model(**config["model"]).to(device)
-    state = load_checkpoint(source)
     model.load_state_dict(state["model_state_dict"])
     probes, benchmark, sweep = _build_probes(evaluation, attack_factory, seed)
     results = evaluate_model(
         model, _load_test(config), probes, device=device, max_samples=evaluation.get("max_samples"),
-        ece_bins=evaluation.get("ece_bins", 15), example_probe="pgd20",
+        ece_bins=evaluation.get("ece_bins", 15), example_probe="pgd20", seed=seed,
     )
     curve = [
         {"epsilon": budget, "robust_acc": results.probes[key]["robust_accuracy"]}

@@ -1,7 +1,9 @@
 """Batch evaluation with bounded-memory calibration and perturbation statistics."""
 
-from collections.abc import Mapping
-from dataclasses import dataclass, field
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass
+from hashlib import blake2b
 from time import perf_counter
 from typing import TypedDict
 
@@ -11,6 +13,7 @@ from torch.nn import functional as F
 from torch.utils.data import DataLoader
 
 from adv_platform.attacks.base import BaseAttack
+from adv_platform.utils.seed import capture_rng_state, restore_rng_state, seed_everything
 
 
 class Metrics(TypedDict):
@@ -106,7 +109,19 @@ class _ProbeStats:
     elapsed: float = 0.0
     batches: int = 0
     peak_bytes: int | None = None
-    valid: bool = field(default=True)
+    valid: bool = True
+
+
+@contextmanager
+def _probe_rng(seed: int, name: str, batch: int) -> Iterator[None]:
+    """Isolate a deterministic probe/batch stream, including other visible CUDA devices."""
+    digest = blake2b(f"{seed}:{batch}:{name}".encode(), digest_size=4).digest()
+    original_state = capture_rng_state()
+    try:
+        seed_everything(int.from_bytes(digest, "little"))
+        yield
+    finally:
+        restore_rng_state(original_state)
 
 
 def _apply_probe(
@@ -155,6 +170,7 @@ def evaluate_model(
     ece_bins: int = 15,
     example_probe: str | None = None,
     example_count: int = 4,
+    seed: int | None = None,
 ) -> Results:
     """Evaluate [B,C,H,W] pixels and [B] labels using paired, identical batches."""
     if max_samples is not None and max_samples < 1:
@@ -163,10 +179,13 @@ def evaluate_model(
         raise ValueError("ece_bins and example_count must be positive")
     clean = _Accumulator(ece_bins)
     observed = {name: _ProbeStats(_Accumulator(ece_bins)) for name in probes}
-    examples = None
+    example_batches: list[tuple[Tensor, ...]] = []
+    remaining_examples = example_count
+    if seed is None:
+        seed = torch.initial_seed()
 
     with BaseAttack.attack_context(model):
-        for images, labels in loader:
+        for batch, (images, labels) in enumerate(loader):
             if max_samples is not None:
                 remaining = max_samples - clean.count
                 images, labels = images[:remaining], labels[:remaining]
@@ -175,22 +194,25 @@ def evaluate_model(
                 logits_clean = model(images)
                 clean_correct = clean.update(logits_clean, labels)
             for name, probe in probes.items():
-                adversarial, elapsed, peak = _apply_probe(probe, model, images, labels)
                 stats = observed[name]
-                with torch.no_grad():
-                    logits_adv = model(adversarial)
-                    correct = stats.classes.update(logits_adv, labels)
-                    stats.robust_correct += (correct & clean_correct).sum().item()
-                    stats.valid &= _inside_bounds(probe, images, adversarial)
+                with _probe_rng(seed, name, batch):
+                    adversarial, elapsed, peak = _apply_probe(probe, model, images, labels)
+                    with torch.no_grad():
+                        logits_adv = model(adversarial)
+                        correct = stats.classes.update(logits_adv, labels)
+                        stats.robust_correct += (correct & clean_correct).sum().item()
+                        stats.valid &= _inside_bounds(probe, images, adversarial)
                 stats.elapsed += elapsed
                 stats.batches += 1
                 if peak is not None:
                     stats.peak_bytes = max(stats.peak_bytes or 0, peak)
-                if name == example_probe and examples is None:
-                    examples = Examples(*(
-                        tensor[:example_count].detach().cpu().clone()
+                if name == example_probe and remaining_examples:
+                    count = min(remaining_examples, len(labels))
+                    example_batches.append(tuple(
+                        tensor[:count].detach().cpu().clone()
                         for tensor in (images, adversarial, labels, logits_clean, logits_adv)
                     ))
+                    remaining_examples -= count
             if max_samples is not None and clean.count >= max_samples:
                 break
     if not clean.count:
@@ -206,4 +228,7 @@ def evaluate_model(
         }
         for name, stats in observed.items()
     }
+    examples = None
+    if example_batches:
+        examples = Examples(*(torch.cat(parts) for parts in zip(*example_batches)))
     return Results(clean.count, clean.summarize(), probe_metrics, examples)

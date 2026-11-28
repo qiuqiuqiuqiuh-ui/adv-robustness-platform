@@ -1,19 +1,28 @@
 import csv
 import json
+import random
+import runpy
+import sys
+from contextlib import nullcontext
 from pathlib import Path
+from types import ModuleType
 
+import numpy as np
 import pytest
 import torch
+import yaml
 from PIL import Image
 from torch import Tensor, nn
 from torch.utils.data import DataLoader, TensorDataset
 
-from adv_platform.attacks.base import BaseAttack
+from adv_platform.attacks import FGSM, PGD, AutoAttackWrapper, BaseAttack, build_attack
 from adv_platform.evaluation import pipeline
 from adv_platform.evaluation.evaluator import Probe, evaluate_model
 from adv_platform.evaluation.sanity_checks import run_sanity_checks
+from adv_platform.models.normalization import NormalizedModel
 from adv_platform.utils.checkpoint import experiment_metadata, save_checkpoint
-from adv_platform.utils.seed import capture_rng_state
+from adv_platform.utils.resume import CheckpointManager
+from adv_platform.utils.seed import capture_rng_state, seed_everything
 
 
 class FixedClassifier(nn.Module):
@@ -54,6 +63,7 @@ def test_evaluator_caps_batches_and_records_robust_not_recovered_errors() -> Non
     assert results.probes["fgsm"]["seconds_per_sample"] >= 0
     assert results.probes["fgsm"]["peak_cuda_bytes"] is None
     assert results.examples is not None and results.examples.clean.grad_fn is None
+    assert len(results.examples.labels) == 3
     assert all(isinstance(value, float) for value in results.clean.values())
     assert 0 <= results.clean["ece"] <= 1
     recovered = evaluate_model(
@@ -122,3 +132,137 @@ def test_pipeline_writes_report_tables_and_pngs(tmp_path: Path, monkeypatch) -> 
     for filename in ("robustness_curves.png", "adversarial_examples.png"):
         with Image.open(tmp_path / filename) as figure:
             assert figure.width > 300 and figure.info["dpi"][0] == pytest.approx(300, abs=.01)
+
+
+def test_rounded_sweep_point_reuses_actual_benchmark_budget() -> None:
+    eps = 8 / 255
+    probes, benchmark, sweep = pipeline._build_probes(
+        {"eps": eps, "epsilon_sweep": [0, .03137, eps, .031371], "large_eps": None},
+        build_attack, 43,
+    )
+    assert benchmark == ["fgsm", "pgd20"]
+    assert list(sweep) == [0, .031371, eps]
+    assert sweep[eps] == "pgd20" and probes["pgd20"].eps == eps
+    assert probes[sweep[0]].eps == 0
+    assert probes[sweep[.031371]].eps == .031371
+
+
+def test_evaluation_requires_normalized_model() -> None:
+    with pytest.raises(ValueError, match="normalized model"):
+        pipeline.run_evaluation({"model": {"normalized": False}})
+
+
+def test_real_pgd_isolated_from_autoattack_rng(monkeypatch) -> None:
+    class AutoAttackStub:
+        def __init__(self, model, **options):
+            pass
+
+        def run_standard_evaluation(self, pixels, labels, *, bs):
+            torch.manual_seed(999)
+            random.seed(999)
+            np.random.seed(999)
+            return pixels
+
+    backend = ModuleType("autoattack")
+    backend.AutoAttack = AutoAttackStub
+    monkeypatch.setitem(sys.modules, "autoattack", backend)
+
+    class TracingPGD(PGD):
+        def __init__(self):
+            super().__init__(.1, .025, 2, random_start=True)
+            self.outputs = []
+
+        def generate(self, model, images, labels):
+            result = super().generate(model, images, labels)
+            self.outputs.append(result.clone())
+            return result
+
+    def run(include_autoattack):
+        seed_everything(42)
+        baseline = capture_rng_state()
+        trace = TracingPGD()
+        probes = {"pgd20": Probe(trace, .1)}
+        if include_autoattack:
+            probes["autoattack"] = Probe(AutoAttackWrapper(.1, seed=999), .1)
+        loader = _data()
+        loader.generator = torch.Generator().manual_seed(123)
+        results = evaluate_model(
+            FixedClassifier(), loader, probes, device=torch.device("cpu"), seed=42
+        )
+        after = capture_rng_state()
+        assert torch.equal(baseline["torch"], after["torch"])
+        assert baseline["python"] == after["python"]
+        assert baseline["numpy"] == after["numpy"]
+        return trace.outputs, results.probes["pgd20"]
+
+    baseline, left = run(False)
+    combined, right = run(True)
+    assert len(baseline) == len(combined) == 3
+    assert all(torch.equal(a, b) for a, b in zip(baseline, combined))
+    for metric in ("accuracy", "robust_accuracy", "loss", "confidence", "ece", "bounds_valid"):
+        assert left[metric] == right[metric]
+
+
+@pytest.mark.parametrize(("method", "resume", "expected"), [
+    ("erm", None, "best_clean.pt"),
+    ("pgd_at", None, "best_robust.pt"),
+    ("trades", "auto", "latest_prev.pt"),
+    ("erm", "explicit", "best_robust.pt"),
+])
+def test_evaluate_cli_real_probes_and_checkpoint_selection(
+    tmp_path: Path, monkeypatch, method: str, resume: str | None, expected: str
+) -> None:
+    def classifier(**options):
+        return NormalizedModel(FixedClassifier(), (0.,) * 3, (1.,) * 3)
+
+    monkeypatch.setattr(pipeline, "build_model", classifier)
+    monkeypatch.setattr(pipeline, "_load_test", lambda config: _data())
+    observations = {"fgsm": 0, "pgd": 0}
+
+    def observe(original, name):
+        def generate(self, model, images, labels):
+            output = original(self, model, images, labels)
+            observations[name] += not torch.equal(output, images)
+            return output
+        return generate
+
+    monkeypatch.setattr(FGSM, "generate", observe(FGSM.generate, "fgsm"))
+    monkeypatch.setattr(PGD, "generate", observe(PGD.generate, "pgd"))
+    checkpoints = CheckpointManager(tmp_path / "checkpoints")
+    first = {
+        "epoch": 0, "model_state_dict": classifier().state_dict(), "optimizer_state_dict": {},
+        "scheduler_state_dict": None, "best_robust_acc": None, "rng_state": capture_rng_state(),
+        "metadata": experiment_metadata({}, 1, torch.device("cpu")),
+    }
+    checkpoints.save_epoch(first, val_clean_acc=.4, val_robust_acc=.8)
+    checkpoints.save_epoch({**first, "epoch": 1}, val_clean_acc=.9, val_robust_acc=.7)
+    if resume == "auto":
+        checkpoints.latest.write_bytes(b"truncated checkpoint")
+
+    config = {
+        "seed": 11, "device": "cpu", "model": {"num_classes": 2}, "training": {"method": method},
+        "evaluation": {"eps": 8 / 255, "epsilon_sweep": [0, .03137], "large_eps": None},
+    }
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    command = [
+        "scripts/evaluate.py", "--config", str(config_path), "--max-samples", "4",
+        "--checkpoint-dir", str(checkpoints.directory), "--report-dir", str(tmp_path),
+        "--log-dir", str(tmp_path),
+    ]
+    if resume is not None:
+        command.extend(["--resume", str(checkpoints.best) if resume == "explicit" else resume])
+    monkeypatch.setattr(sys, "argv", command)
+    warning = pytest.warns(UserWarning, match="Ignoring unreadable") if resume == "auto" else (
+        nullcontext()
+    )
+    with warning:
+        runpy.run_path("scripts/evaluate.py", run_name="__main__")
+
+    report = json.loads((tmp_path / "eval_report.json").read_text(encoding="utf-8"))
+    assert Path(report["checkpoint"]) == checkpoints.directory / expected
+    assert report["num_samples"] == 4
+    assert set(report["robust_acc"]) == {"fgsm", "pgd20"}
+    assert report["sanity_checks"]["perturbation_bounds"]["status"] == "PASS"
+    assert [point["epsilon"] for point in report["epsilon_curves"]["pgd20"]] == [0, 8 / 255]
+    assert all(count > 0 for count in observations.values())
