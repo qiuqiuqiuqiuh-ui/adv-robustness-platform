@@ -9,6 +9,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
+from typing import Literal
 
 import torch
 from torch import nn
@@ -23,15 +24,17 @@ from adv_platform.utils.checkpoint import (
 )
 from adv_platform.utils.seed import restore_rng_state
 
-_LOAD_ERRORS = (OSError, RuntimeError, EOFError, ValueError, pickle.UnpicklingError)
+# The weights-only loader can raise IndexError on malformed pickle streams.
+_LOAD_ERRORS = (OSError, RuntimeError, EOFError, ValueError, IndexError, pickle.UnpicklingError)
 
 
 @dataclass(frozen=True)
 class ResumeState:
-    """The next epoch and best persisted validation score after a restore."""
+    """The next epoch and scores of readable best checkpoints in this run directory."""
 
     start_epoch: int = 0
     best_robust_acc: float | None = None
+    best_clean_acc: float | None = None
 
 
 def _copy_atomic(source: Path, target: Path) -> None:
@@ -60,6 +63,7 @@ class CheckpointManager:
         self.latest = self.directory / "latest.pt"
         self.previous = self.directory / "latest_prev.pt"
         self.best = self.directory / "best_robust.pt"
+        self.best_clean = self.directory / "best_clean.pt"
 
     def load(self, resume: str | Path) -> tuple[Path, Checkpoint] | None:
         """Return the actual path and state from an explicit file or valid auto candidate."""
@@ -83,19 +87,28 @@ class CheckpointManager:
         checkpoint: Checkpoint,
         *,
         val_robust_acc: float | None = None,
+        val_clean_acc: float | None = None,
         loader_generators: Mapping[str, torch.Generator] | None = None,
     ) -> float | None:
-        """Update latest and previous, and publish a higher validation robust score."""
+        """Publish the epoch and opt-in validation winners, returning the best robust score."""
+        for name, score in (("val_robust_acc", val_robust_acc), ("val_clean_acc", val_clean_acc)):
+            if score is not None and not 0 <= score <= 1:
+                raise ValueError(f"{name} must be in [0, 1]")
         new_state = checkpoint.copy()
         if loader_generators:
             new_state["loader_rng_state"] = {
                 key: generator.get_state() for key, generator in loader_generators.items()
             }
-        best = self._persisted_best(new_state["best_robust_acc"])
-        improved = val_robust_acc is not None and (best is None or val_robust_acc > best)
-        if val_robust_acc is not None and not 0 <= val_robust_acc <= 1:
-            raise ValueError("val_robust_acc must be in [0, 1]")
-        new_state["best_robust_acc"] = val_robust_acc if improved else best
+        robust_best = self._persisted_best(self.best, "best_robust_acc")
+        clean_best = self._persisted_best(self.best_clean, "best_clean_acc")
+        improved_robust = val_robust_acc is not None and (
+            robust_best is None or val_robust_acc > robust_best
+        )
+        improved_clean = val_clean_acc is not None and (
+            clean_best is None or val_clean_acc > clean_best
+        )
+        new_state["best_robust_acc"] = val_robust_acc if improved_robust else robust_best
+        new_state["best_clean_acc"] = val_clean_acc if improved_clean else clean_best
         self.directory.mkdir(parents=True, exist_ok=True)
 
         with TemporaryDirectory(prefix="adv-platform-checkpoint-") as scratch:
@@ -103,31 +116,38 @@ class CheckpointManager:
             save_checkpoint(staged, new_state)
             load_checkpoint(staged)
             if self.latest.is_file():
+                backup = Path(scratch) / "previous.pt"
                 try:
-                    load_checkpoint(self.latest)
+                    shutil.copyfile(self.latest, backup)
+                    load_checkpoint(backup)
                 except _LOAD_ERRORS:
                     warnings.warn(
                         f"Preserving previous checkpoint because {self.latest} is unreadable",
                         stacklevel=2,
                     )
                 else:
-                    _copy_atomic(self.latest, self.previous)
-            if improved:
+                    _copy_atomic(backup, self.previous)
+            if improved_robust:
                 _copy_atomic(staged, self.best)
+            if improved_clean:
+                _copy_atomic(staged, self.best_clean)
             _copy_atomic(staged, self.latest)
         return new_state["best_robust_acc"]
 
-    def _persisted_best(self, fallback: float | None) -> float | None:
-        if not self.best.is_file():
-            return fallback
-        try:
-            score = load_checkpoint(self.best)["best_robust_acc"]
-        except _LOAD_ERRORS:
-            warnings.warn(f"Ignoring unreadable checkpoint {self.best}", stacklevel=2)
+    @staticmethod
+    def _persisted_best(
+        path: Path, metric: Literal["best_robust_acc", "best_clean_acc"]
+    ) -> float | None:
+        if not path.is_file():
             return None
-        if score is not None and (fallback is None or score > fallback):
-            return score
-        return fallback
+        try:
+            score = load_checkpoint(path).get(metric)
+            if type(score) not in (int, float) or not 0 <= score <= 1:
+                raise ValueError(f"Invalid {metric}")
+        except _LOAD_ERRORS:
+            warnings.warn(f"Ignoring unreadable checkpoint {path}", stacklevel=2)
+            return None
+        return float(score)
 
     def restore(
         self,
@@ -165,8 +185,11 @@ class CheckpointManager:
             for key, generator in loader_generators.items():
                 generator.set_state(loader_states[key].cpu())
         restore_rng_state(checkpoint["rng_state"])
-        best = self._persisted_best(checkpoint["best_robust_acc"])
-        return ResumeState(checkpoint["epoch"] + 1, best)
+        return ResumeState(
+            start_epoch=checkpoint["epoch"] + 1,
+            best_robust_acc=self._persisted_best(self.best, "best_robust_acc"),
+            best_clean_acc=self._persisted_best(self.best_clean, "best_clean_acc"),
+        )
 
     def write_metadata(self, metadata: ExperimentMetadata) -> Path:
         """Persist experiment provenance as atomic, human-readable JSON."""

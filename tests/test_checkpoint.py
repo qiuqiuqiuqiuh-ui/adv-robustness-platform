@@ -1,7 +1,11 @@
+import builtins
+import io
 import json
 import random
 import re
+import sys
 from pathlib import Path
+from types import ModuleType
 
 import numpy as np
 import pytest
@@ -124,3 +128,147 @@ def test_notebook_format_code_cells_and_no_literal_credentials() -> None:
         compile("".join(cell["source"]), f"{path}:{cell['id']}", "exec")
     assert not re.search(r"(?:github_pat_|ghp_)[A-Za-z0-9_]{20,}", raw)
     assert "userdata.get" in raw and "GITHUB_TOKEN" in raw
+
+
+@pytest.mark.parametrize("corruption", ["truncated_zip", "short_unreadable_content"])
+def test_auto_falls_back_and_preserves_backup(tmp_path: Path, corruption: str) -> None:
+    manager = CheckpointManager(tmp_path)
+    manager.save_epoch(_checkpoint(0), val_robust_acc=0.7)
+    manager.save_epoch(_checkpoint(1), val_robust_acc=0.8)
+    broken = (manager.latest.read_bytes()[:64] if corruption == "truncated_zip"
+              else b"truncated checkpoint")
+    manager.latest.write_bytes(broken)
+
+    with pytest.warns(UserWarning, match="Ignoring unreadable"):
+        loaded = manager.load("auto")
+    assert loaded is not None
+    path, state = loaded
+    assert path == manager.previous and state["epoch"] == 0
+
+    with pytest.warns(UserWarning, match="Preserving previous"):
+        score = manager.save_epoch(_checkpoint(1), val_robust_acc=0.6)
+    assert score == 0.8
+    assert load_checkpoint(manager.previous)["epoch"] == 0
+
+    manager.latest.write_bytes(broken)
+    manager.previous.write_bytes(broken)
+    with pytest.warns(UserWarning, match="Ignoring unreadable") as warning_records:
+        with pytest.raises(RuntimeError, match="No valid checkpoint"):
+            manager.load("auto")
+    assert len(warning_records) == 2
+
+
+def _checkpoint(epoch: int, best_robust_acc: float | None = None) -> Checkpoint:
+    return {
+        "epoch": epoch,
+        "model_state_dict": {},
+        "optimizer_state_dict": {},
+        "scheduler_state_dict": None,
+        "best_robust_acc": best_robust_acc,
+        "rng_state": capture_rng_state(),
+        "metadata": experiment_metadata({}, 42, torch.device("cpu")),
+    }
+
+
+def test_clean_and_robust_checkpoints_are_independent(tmp_path: Path) -> None:
+    manager = CheckpointManager(tmp_path)
+    assert manager.save_epoch(_checkpoint(0), val_clean_acc=.4, val_robust_acc=.8) == .8
+    assert manager.save_epoch(_checkpoint(1), val_clean_acc=.9, val_robust_acc=.7) == .8
+    assert manager.save_epoch(_checkpoint(2), val_clean_acc=.9, val_robust_acc=.7) == .8
+    clean = load_checkpoint(manager.best_clean)
+    robust = load_checkpoint(manager.best)
+    latest = load_checkpoint(manager.latest)
+    assert clean["epoch"] == 1
+    assert robust["epoch"] == 0
+    assert latest["epoch"] == 2
+    assert latest["best_clean_acc"] == .9 and latest["best_robust_acc"] == .8
+    assert load_checkpoint(manager.previous)["epoch"] == 1
+
+
+def test_erm_saves_only_best_clean(tmp_path: Path) -> None:
+    manager = CheckpointManager(tmp_path)
+    assert manager.save_epoch(_checkpoint(0), val_clean_acc=.4) is None
+    assert manager.save_epoch(_checkpoint(1), val_clean_acc=.9) is None
+    assert load_checkpoint(manager.best_clean)["epoch"] == 1
+    assert not manager.best.exists()
+
+
+@pytest.mark.parametrize("damage", ["missing", "unreadable"])
+def test_missing_or_unreadable_best_is_replaced(
+    tmp_path: Path, damage: str
+) -> None:
+    manager = CheckpointManager(tmp_path)
+    manager.save_epoch(_checkpoint(0), val_robust_acc=.8, val_clean_acc=.9)
+    for path in (manager.best, manager.best_clean):
+        if damage == "missing":
+            path.unlink()
+        else:
+            path.write_bytes(b"truncated checkpoint")
+
+    if damage == "unreadable":
+        with pytest.warns(UserWarning, match="Ignoring unreadable"):
+            score = manager.save_epoch(_checkpoint(1, .8), val_robust_acc=.7, val_clean_acc=.8)
+    else:
+        score = manager.save_epoch(_checkpoint(1, .8), val_robust_acc=.7, val_clean_acc=.8)
+
+    assert score == .7
+    assert load_checkpoint(manager.best)["epoch"] == 1
+    assert load_checkpoint(manager.best_clean)["epoch"] == 1
+    assert load_checkpoint(manager.latest)["best_clean_acc"] == .8
+
+
+def test_backup_reads_latest_only_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    manager = CheckpointManager(tmp_path)
+    manager.save_epoch(_checkpoint(0))
+    reads = []
+
+    def track_open(original):
+        def tracked(file, mode="r", *args, **kwargs):
+            if isinstance(file, (str, Path)) and Path(file) == manager.latest and mode == "rb":
+                reads.append(file)
+            return original(file, mode, *args, **kwargs)
+        return tracked
+
+    with monkeypatch.context() as patches:
+        patches.setattr(builtins, "open", track_open(builtins.open))
+        patches.setattr(io, "open", track_open(io.open))
+        manager.save_epoch(_checkpoint(1))
+    assert len(reads) == 1
+    assert load_checkpoint(manager.previous)["epoch"] == 0
+
+
+@pytest.mark.parametrize(("smoke", "override", "limit", "expected"), [
+    (False, "", None, []),
+    (False, "", 1000, ["--max-samples", "1000"]),
+    (False, "/content/weight.pt", 50,
+     ["--resume", "/content/weight.pt", "--max-samples", "50"]),
+    (True, "", None, ["--resume", "auto"]),
+    (True, "/content/weight.pt", None, ["--resume", "/content/weight.pt"]),
+])
+def test_colab_evaluation_dispatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, smoke: bool, override: str,
+    limit: int | None, expected: list[str],
+) -> None:
+    path = Path("notebooks/colab_runner.ipynb")
+    notebook = json.loads(path.read_text(encoding="utf-8"))
+    cell = next("".join(cell["source"]) for cell in notebook["cells"]
+                if 'run_project("scripts/evaluate.py"' in "".join(cell["source"]))
+    display_module = ModuleType("IPython.display")
+    display_module.Image = display_module.Markdown = display_module.display = lambda *a, **k: None
+    monkeypatch.setitem(sys.modules, "IPython.display", display_module)
+    requests = []
+    scope = {
+        "effective": {"smoke": smoke}, "EVAL_CHECKPOINT": override, "MAX_SAMPLES": limit,
+        "report_dir": tmp_path, "checkpoint_dir": tmp_path, "cli_args": ["--config", "test.yaml"],
+        "run_project": lambda *args: requests.append(list(args)),
+    }
+    exec(compile(cell, str(path), "exec"), scope)
+    assert requests == [["scripts/evaluate.py", "--config", "test.yaml", *expected]]
+
+
+def test_boolean_epoch_is_rejected(tmp_path: Path) -> None:
+    path = tmp_path / "checkpoint.pt"
+    state = _checkpoint(0)
+    torch.save({**state, "epoch": True}, path)
+    with pytest.raises(ValueError, match="invalid epoch"):
+        load_checkpoint(path)

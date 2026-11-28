@@ -32,6 +32,7 @@ class ExperimentMetadata(_OptionalMetadata):
 class _OptionalCheckpoint(TypedDict, total=False):
     scaler_state_dict: dict[str, Any] | None
     loader_rng_state: dict[str, Tensor]
+    best_clean_acc: float | None
 
 
 class Checkpoint(_OptionalCheckpoint):
@@ -95,6 +96,6 @@ def load_checkpoint(path: str | Path, map_location: str | torch.device = "cpu") 
     missing = Checkpoint.__required_keys__ - checkpoint.keys()
     if missing:
         raise ValueError(f"Checkpoint {path} is missing fields: {', '.join(sorted(missing))}")
-    if not isinstance(checkpoint["epoch"], int) or checkpoint["epoch"] < 0:
+    if type(checkpoint["epoch"]) is not int or checkpoint["epoch"] < 0:
         raise ValueError(f"Checkpoint {path} has an invalid epoch")
     return checkpoint
