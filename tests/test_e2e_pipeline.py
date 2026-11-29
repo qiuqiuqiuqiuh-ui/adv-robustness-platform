@@ -126,6 +126,8 @@ def test_full_pipeline_and_cross_model_reports(tmp_path: Path, monkeypatch) -> N
     assert all(row["num_samples"] == "4" and row["fgsm"] and row["pgd20"] for row in rows)
     assert all(row["autoattack"] == "" for row in rows)
     assert "| TRADES |" in (overview / "comparison_table.md").read_text(encoding="utf-8")
+    for filename in ("comparison_table.md", "comparison_table.csv"):
+        assert b"\r\n" not in (overview / filename).read_bytes()
     with Image.open(overview / "robustness_curves.png") as chart:
         assert chart.format == "PNG" and chart.info["dpi"][0] == pytest.approx(300, abs=.01)
 

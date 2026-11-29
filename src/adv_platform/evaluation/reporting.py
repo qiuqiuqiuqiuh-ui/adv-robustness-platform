@@ -16,6 +16,7 @@ def write_report(directory: str | Path, report: EvaluationReport, results: Resul
     report_path.write_text(
         json.dumps(report, ensure_ascii=False, allow_nan=False, indent=2) + "\n",
         encoding="utf-8",
+        newline="\n",
     )
     methods = ["clean", *report["robust_acc"]]
     columns = ["method", "num_samples", "accuracy", "loss", "confidence", "ece",
@@ -25,7 +26,7 @@ def write_report(directory: str | Path, report: EvaluationReport, results: Resul
         "| --- | ---: | ---: | ---: | ---: |",
     ]
     with (directory / "summary.csv").open("w", encoding="utf-8", newline="") as stream:
-        writer = csv.DictWriter(stream, fieldnames=columns)
+        writer = csv.DictWriter(stream, fieldnames=columns, lineterminator="\n")
         writer.writeheader()
         for method in methods:
             metrics = results.clean if method == "clean" else results.probes[method]
@@ -38,5 +39,7 @@ def write_report(directory: str | Path, report: EvaluationReport, results: Resul
                 f"| {method} | {accuracy:.2%} | {metrics['loss']:.4f} | "
                 f"{metrics['confidence']:.2%} | {metrics['ece']:.4f} |"
             )
-    (directory / "summary.md").write_text("\n".join(markdown) + "\n", encoding="utf-8")
+    (directory / "summary.md").write_text(
+        "\n".join(markdown) + "\n", encoding="utf-8", newline="\n",
+    )
     return report_path
