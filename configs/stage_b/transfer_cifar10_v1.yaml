@@ -1,0 +1,17 @@
+data:
+  batch_size: 128
+  num_workers: 2
+  download: false
+attack:
+  norm: Linf
+  eps: 0.03137254901960784
+models:
+  Standard ERM:
+    model: {name: resnet18_cifar, num_classes: 10, normalized: true}
+    checkpoint: cifar10_erm/best_clean.pt
+  PGD-AT:
+    model: {name: resnet18_cifar, num_classes: 10, normalized: true}
+    checkpoint: cifar10_pgd_at/best_robust.pt
+  TRADES:
+    model: {name: resnet18_cifar, num_classes: 10, normalized: true}
+    checkpoint: cifar10_trades/best_robust.pt
