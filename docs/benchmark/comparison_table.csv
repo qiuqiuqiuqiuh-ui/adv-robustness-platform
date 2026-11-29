@@ -1,0 +1,4 @@
+model,method,num_samples,seed,epsilon,clean_acc,fgsm,pgd20,autoattack,git_commit,checkpoint
+Standard ERM,erm,10000,42,0.03137254901960784,0.9475,0.3923,0.0,0.0,fe4c18d613d173e8eb71de5657168249ce5182ca,/content/drive/MyDrive/adv-robustness-exp/checkpoints/cifar10_erm/best_clean.pt
+PGD-AT,pgd_at,10000,42,0.03137254901960784,0.8041,0.5397,0.4837,0.4467,fe4c18d613d173e8eb71de5657168249ce5182ca,/content/drive/MyDrive/adv-robustness-exp/checkpoints/cifar10_pgd_at/best_robust.pt
+TRADES,trades,10000,42,0.03137254901960784,0.8224,0.5732,0.5092,0.4772,fe4c18d613d173e8eb71de5657168249ce5182ca,/content/drive/MyDrive/adv-robustness-exp/checkpoints/cifar10_trades/best_robust.pt

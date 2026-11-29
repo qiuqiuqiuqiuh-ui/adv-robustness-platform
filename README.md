@@ -40,7 +40,7 @@ $projectPython = ".\.venv\Scripts\python.exe"
 | `defenses/base.py` | `BaseDefense(model, train_loader, val_loader, optimizer, scheduler, config)`。每次 `train_epoch(epoch)` 返回 `train_loss`、`train_acc`、`val_clean_acc`、`val_robust_acc`。epoch 从 0 起算，缺少鲁棒评测时该值为 `None`。 |
 | `evaluation/schema.py` | `EvaluationReport` 记录 clean / robust accuracy、epsilon 曲线、自检、样本数、Checkpoint 路径与实验元数据。准确率统一使用 `[0, 1]`。 |
 | `utils/checkpoint.py` | Checkpoint 保存已完成的 epoch、模型/优化器/调度器状态、可选 scaler、验证集最佳鲁棒准确率、随机状态与元数据。基础 I/O 使用同目录临时文件与原子替换，文件读取使用 weights-only 模式。 |
-| `scripts/` | 两个 CLI 共享 `--config`、`--data-dir`、`--checkpoint-dir`、`--log-dir`、`--report-dir`、`--resume`、`--device`、`--seed`。CLI 覆盖 YAML，路径相对于命令的工作目录。烟雾评测默认加载 `latest.pt`，也可用 `--resume` 指定文件。 |
+| `scripts/` | `train.py` 与 `evaluate.py` 共享 `--config`、`--data-dir`、`--checkpoint-dir`、`--log-dir`、`--report-dir`、`--resume`、`--device`、`--seed`。CLI 覆盖 YAML，路径相对于命令的工作目录。烟雾评测默认加载 `latest.pt`，也可用 `--resume` 指定文件。 |
 
 ## Colab 正式基准
 
@@ -75,15 +75,29 @@ python "scripts/aggregate_results.py" --reports-dir "reports" --output-dir "outp
 
 - `src/adv_platform/` 维护模型、数据、训练与评测契约及工具。
 - `configs/` 提供 CPU 烟雾配置和三组 CIFAR-10 实验配置。
-- `scripts/` 提供两个命令入口，`notebooks/` 留给 Colab 调度。
+- `scripts/` 提供三个 CLI 入口：`train.py`、`evaluate.py`、`aggregate_results.py`。
+- `notebooks/` 提供 Colab 运行入口。
 - `tests/` 包含无需下载 CIFAR-10 的 CPU 测试。
+- `docs/benchmark/` 保存正式基准的汇总表和 PGD-20 曲线。
 
 ## CIFAR-10 基准结果
 
-等待三组正式实验完成。此表将在核验报告后更新。采用 `ε = 8/255` 的 L∞ 像素空间预算。
+三组 CIFAR-10 ResNet-18 实验均使用官方测试集的 10,000 张图像，固定提交 `fe4c18d613d173e8eb71de5657168249ce5182ca` 和 seed 42。表中的三种攻击采用像素空间 L∞ 预算 `ε = 8/255`。
 
 | 方法 | Clean | FGSM | PGD-20 | AutoAttack |
 | --- | ---: | ---: | ---: | ---: |
-| Standard ERM | 待测 | 待测 | 待测 | 待测 |
-| PGD-AT | 待测 | 待测 | 待测 | 待测 |
-| TRADES | 待测 | 待测 | 待测 | 待测 |
+| Standard ERM | 94.75% | 39.23% | 0.00% | 0.00% |
+| PGD-AT | 80.41% | 53.97% | 48.37% | 44.67% |
+| TRADES | 82.24% | 57.32% | 50.92% | 47.72% |
+
+在本次单 seed 实验中，TRADES 的 AutoAttack 准确率比 PGD-AT 高 3.05 个百分点，Clean 准确率低于 Standard ERM 12.51 个百分点。
+
+![三种训练方法在不同扰动预算下的 PGD-20 鲁棒准确率](docs/benchmark/robustness_curves.png)
+
+曲线的 PGD-20 扰动预算为 `{0, 2, 4, 8, 12, 16}/255`。三份正式报告的四项诊断均通过，覆盖退化曲线单调性、PGD-20 与 FGSM 的准确率顺序、大预算 `ε = 0.5` 下鲁棒准确率归零，以及扰动界合规。
+
+训练均完成 100 轮。按从 1 开始的轮次计数，ERM 用第 99 轮的 `best_clean.pt`（验证集 Clean 准确率 94.90%），PGD-AT 和 TRADES 分别用第 66、92 轮的 `best_robust.pt`（验证集 PGD-10 鲁棒准确率 50.38%、53.06%）。
+
+Google Drive 报告目录依次为 `reports/cifar10_erm`、`reports/cifar10_pgd_at` 和 `reports/cifar10_trades`。实测使用 PyTorch `2.14.1+cu130`、CUDA 13.0 和 AutoAttack 固定提交 `a39220048b3c9f2cca9a4d3a54604793c68eca7e`。ERM 在 T4 上完成训练和评测。PGD-AT 在 T4 上完成前 24 轮，在 A100 上续训和评测。TRADES 在 A100 上完成训练和评测。
+
+[汇总表 Markdown](docs/benchmark/comparison_table.md) · [汇总表 CSV](docs/benchmark/comparison_table.csv)
