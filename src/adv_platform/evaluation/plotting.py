@@ -11,21 +11,25 @@ from adv_platform.evaluation.evaluator import Examples
 from adv_platform.evaluation.schema import EpsilonPoint
 
 
-def plot_robustness_curves(path: Path, curves: Mapping[str, list[EpsilonPoint]]) -> None:
+def plot_robustness_curves(
+    path: Path, curves: Mapping[str, list[EpsilonPoint]], *, norm: str = "Linf",
+) -> None:
     """Write a 300-DPI comparison of robustness against pixel-space epsilon."""
     fig = Figure(figsize=(6.3, 4.1), layout="constrained")
     FigureCanvasAgg(fig)
     ax = fig.subplots()
+    scale = 1 if norm == "L2" else 255
+    xlabel = "Pixel-space L2 epsilon" if norm == "L2" else "Pixel-space epsilon (1/255 units)"
     try:
         for label, points in curves.items():
             ordered = sorted(points, key=lambda item: item["epsilon"])
             if ordered:
                 ax.plot(
-                    [255 * item["epsilon"] for item in ordered],
+                    [scale * item["epsilon"] for item in ordered],
                     [item["robust_acc"] for item in ordered],
                     marker="o", label=label,
                 )
-        ax.set(xlabel="Pixel-space epsilon (1/255 units)", ylabel="Robust accuracy", ylim=(0, 1.02))
+        ax.set(xlabel=xlabel, ylabel="Robust accuracy", ylim=(0, 1.02))
         ax.yaxis.set_major_formatter(PercentFormatter(xmax=1))
         ax.grid(alpha=0.2)
         if ax.lines:

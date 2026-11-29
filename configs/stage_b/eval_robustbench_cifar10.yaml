@@ -1,0 +1,17 @@
+device: auto
+seed: 42
+model:
+  source: robustbench
+  id: Carmon2019Unlabeled
+  dataset: cifar10
+  threat_model: Linf
+data:
+  batch_size: 128
+  num_workers: 2
+  download: false
+evaluation:
+  norm: Linf
+  eps: 0.03137254901960784
+  alpha: 0.00784313725490196
+  autoattack: true
+  autoattack_batch_size: 128
