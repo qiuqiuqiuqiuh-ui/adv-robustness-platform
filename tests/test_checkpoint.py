@@ -251,14 +251,14 @@ def test_colab_evaluation_dispatch(
 ) -> None:
     path = Path("notebooks/colab_runner.ipynb")
     notebook = json.loads(path.read_text(encoding="utf-8"))
-    cell = next("".join(cell["source"]) for cell in notebook["cells"]
-                if 'run_project("scripts/evaluate.py"' in "".join(cell["source"]))
+    cell = next("".join(cell["source"]) for cell in notebook["cells"] if cell["id"] == "colab-7")
     display_module = ModuleType("IPython.display")
     display_module.Image = display_module.Markdown = display_module.display = lambda *a, **k: None
     monkeypatch.setitem(sys.modules, "IPython.display", display_module)
     requests = []
     scope = {
         "effective": {"smoke": smoke}, "EVAL_CHECKPOINT": override, "MAX_SAMPLES": limit,
+        "RUN_MODE": "train_eval", "RECORD_PROVENANCE": False, "external": False,
         "report_dir": tmp_path, "checkpoint_dir": tmp_path, "cli_args": ["--config", "test.yaml"],
         "run_project": lambda *args: requests.append(list(args)),
     }

@@ -1,6 +1,6 @@
 """JSON-compatible evaluation report schema."""
 
-from typing import Literal, TypedDict
+from typing import Any, Literal, TypedDict
 
 from adv_platform.evaluation.evaluator import Metrics, ProbeMetrics
 from adv_platform.utils.checkpoint import ExperimentMetadata
@@ -20,9 +20,35 @@ class SanityCheckResult(TypedDict):
     detail: str
 
 
+class _OptionalProvenance(TypedDict, total=False):
+    model_id: str
+    upstream_revision: str
+    training_config: dict[str, Any]
+    training_seed: int
+    training_gpu_name: str | None
+    training_git_dirty: bool | None
+    training_torch_version: str | None
+    training_cuda_version: str | None
+
+
+class EvaluationProvenance(_OptionalProvenance):
+    """Versioned identity for a Stage B evaluation and the weights it consumed."""
+
+    schema_version: Literal[1]
+    dataset: Literal["cifar10"]
+    split: Literal["test"]
+    evaluation_commit: str | None
+    training_commit: str | None
+    checkpoint_sha256: str | None
+    weights_source: Literal["local", "robustbench"]
+    torchvision_version: str
+    autoattack_revision: str | None
+
+
 class _OptionalMetrics(TypedDict, total=False):
     clean_metrics: Metrics
     probe_metrics: dict[str, ProbeMetrics]
+    provenance: EvaluationProvenance
 
 
 class EvaluationReport(_OptionalMetrics):

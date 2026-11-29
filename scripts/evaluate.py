@@ -9,8 +9,11 @@ def main() -> None:
     """Load the effective config and run the selected evaluation entry point."""
     parser = build_parser("Evaluate an image classifier")
     parser.add_argument("--max-samples", type=int, help="Limit the number of test images")
+    parser.add_argument("--record-provenance", action="store_true", help="Record Stage B weight identity")
     args = parser.parse_args()
     config = apply_cli_overrides(load_config(args.config), args)
+    if args.record_provenance:
+        config.setdefault("evaluation", {})["record_provenance"] = True
     if config.get("smoke"):
         evaluate_smoke(config)
     else:
