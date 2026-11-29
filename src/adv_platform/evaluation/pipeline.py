@@ -197,8 +197,9 @@ def run_external_evaluation(
     checkpoint = None
     if model_id == "Carmon2019Unlabeled":
         # The pinned upstream loader reads a single file for this model.
-        model_dir = Path(options.get("model_dir") or "models")
-        checkpoint = model_dir / "cifar10" / norm / f"{model_id}.pt"
+        model_dir = options.get("model_dir")
+        cache_root = Path("models" if model_dir is None else model_dir)
+        checkpoint = cache_root / "cifar10" / norm / f"{model_id}.pt"
     provenance = _provenance(config, weights_source="robustbench", checkpoint=checkpoint)
     provenance.update(model_id=model_id, upstream_revision=revision)
     return _evaluate_loaded(

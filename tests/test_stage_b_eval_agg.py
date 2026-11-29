@@ -154,6 +154,13 @@ def test_provenance_and_external_cli(tmp_path, monkeypatch):
     assert report["provenance"]["checkpoint_sha256"] == hashlib.sha256(weights.read_bytes()).hexdigest()
     assert report["provenance"]["training_commit"] is None
 
+    monkeypatch.chdir(model_dir)
+    external["model"]["model_dir"] = ""
+    source.write_text(yaml.safe_dump(external), encoding="utf-8")
+    runpy.run_path(str(script), run_name="__main__")
+    report = json.loads((output / "eval_report.json").read_text(encoding="utf-8"))
+    assert report["provenance"]["checkpoint_sha256"] == hashlib.sha256(weights.read_bytes()).hexdigest()
+
     external["evaluation"]["norm"] = "L2"
     with pytest.raises(ValueError, match="match evaluation.norm"):
         pipeline.run_external_evaluation(external)
