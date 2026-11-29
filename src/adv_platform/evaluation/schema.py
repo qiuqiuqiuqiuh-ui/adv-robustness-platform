@@ -29,6 +29,7 @@ class _OptionalProvenance(TypedDict, total=False):
     training_git_dirty: bool | None
     training_torch_version: str | None
     training_cuda_version: str | None
+    ema_weights_exported: bool
 
 
 class EvaluationProvenance(_OptionalProvenance):

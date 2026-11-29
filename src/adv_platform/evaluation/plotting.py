@@ -13,6 +13,7 @@ from adv_platform.evaluation.schema import EpsilonPoint
 
 def plot_robustness_curves(
     path: Path, curves: Mapping[str, list[EpsilonPoint]], *, norm: str = "Linf",
+    title: str | None = None,
 ) -> None:
     """Write a 300-DPI comparison of robustness against pixel-space epsilon."""
     fig = Figure(figsize=(6.3, 4.1), layout="constrained")
@@ -30,6 +31,8 @@ def plot_robustness_curves(
                     marker="o", label=label,
                 )
         ax.set(xlabel=xlabel, ylabel="Robust accuracy", ylim=(0, 1.02))
+        if title:
+            ax.set_title(title)
         ax.yaxis.set_major_formatter(PercentFormatter(xmax=1))
         ax.grid(alpha=0.2)
         if ax.lines:
