@@ -9,7 +9,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
-from typing import Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import torch
 from torch import nn
@@ -23,6 +23,9 @@ from adv_platform.utils.checkpoint import (
     save_checkpoint,
 )
 from adv_platform.utils.seed import restore_rng_state
+
+if TYPE_CHECKING:
+    from adv_platform.defenses.ema import ModelEMA
 
 # The weights-only loader can raise IndexError on malformed pickle streams.
 _LOAD_ERRORS = (OSError, RuntimeError, EOFError, ValueError, IndexError, pickle.UnpicklingError)
@@ -89,12 +92,15 @@ class CheckpointManager:
         val_robust_acc: float | None = None,
         val_clean_acc: float | None = None,
         loader_generators: Mapping[str, torch.Generator] | None = None,
+        export_model_state_dict: dict[str, Any] | None = None,
     ) -> float | None:
         """Publish the epoch and opt-in validation winners, returning the best robust score."""
         for name, score in (("val_robust_acc", val_robust_acc), ("val_clean_acc", val_clean_acc)):
             if score is not None and not 0 <= score <= 1:
                 raise ValueError(f"{name} must be in [0, 1]")
         new_state = checkpoint.copy()
+        if export_model_state_dict is not None and "ema_state_dict" not in checkpoint:
+            raise ValueError("Exporting EMA weights requires their training checkpoint state")
         if loader_generators:
             new_state["loader_rng_state"] = {
                 key: generator.get_state() for key, generator in loader_generators.items()
@@ -127,10 +133,20 @@ class CheckpointManager:
                     )
                 else:
                     _copy_atomic(backup, self.previous)
-            if improved_robust:
-                _copy_atomic(staged, self.best)
-            if improved_clean:
-                _copy_atomic(staged, self.best_clean)
+            if improved_robust or improved_clean:
+                winner = staged
+                if export_model_state_dict is not None:
+                    winner = Path(scratch) / "winner.pt"
+                    inference_state = new_state.copy()
+                    inference_state["training_model_state_dict"] = new_state["model_state_dict"]
+                    inference_state["model_state_dict"] = export_model_state_dict
+                    inference_state["metadata"] = {**new_state["metadata"], "ema_weights_exported": True}
+                    save_checkpoint(winner, inference_state)
+                    load_checkpoint(winner)
+                if improved_robust:
+                    _copy_atomic(winner, self.best)
+                if improved_clean:
+                    _copy_atomic(winner, self.best_clean)
             _copy_atomic(staged, self.latest)
         return new_state["best_robust_acc"]
 
@@ -158,6 +174,7 @@ class CheckpointManager:
         scaler: torch.amp.GradScaler | None = None,
         *,
         loader_generators: Mapping[str, torch.Generator] | None = None,
+        ema: "ModelEMA | None" = None,
     ) -> ResumeState:
         """Restore train state at an epoch boundary and return the next epoch."""
         loaded = self.load(resume) if resume is not None else None
@@ -175,7 +192,17 @@ class CheckpointManager:
         if loader_generators and set(loader_generators) != set(loader_states):
             raise ValueError("The checkpoint DataLoader generators differ from the current run")
 
-        model.load_state_dict(checkpoint["model_state_dict"])
+        ema_state = checkpoint.get("ema_state_dict")
+        if (ema is None) != (ema_state is None):
+            raise ValueError("The checkpoint EMA mode differs from the current run")
+        training_weights = checkpoint["model_state_dict"]
+        if checkpoint["metadata"].get("ema_weights_exported", False):
+            training_weights = checkpoint.get("training_model_state_dict")
+            if training_weights is None:
+                raise ValueError("The EMA export is missing original training weights")
+        if ema is not None and ema_state is not None:
+            ema.load_state_dict(ema_state)
+        model.load_state_dict(training_weights)
         optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
         if scheduler is not None and scheduler_state is not None:
             scheduler.load_state_dict(scheduler_state)

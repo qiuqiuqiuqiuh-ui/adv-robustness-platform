@@ -17,6 +17,7 @@ class _OptionalMetadata(TypedDict, total=False):
     git_dirty: bool | None
     torch_version: str
     cuda_version: str | None
+    ema_weights_exported: bool
 
 
 class ExperimentMetadata(_OptionalMetadata):
@@ -33,6 +34,8 @@ class _OptionalCheckpoint(TypedDict, total=False):
     scaler_state_dict: dict[str, Any] | None
     loader_rng_state: dict[str, Tensor]
     best_clean_acc: float | None
+    ema_state_dict: dict[str, Any]
+    training_model_state_dict: dict[str, Any]
 
 
 class Checkpoint(_OptionalCheckpoint):

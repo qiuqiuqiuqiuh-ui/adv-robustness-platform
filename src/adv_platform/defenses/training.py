@@ -43,6 +43,9 @@ def run_training(config: dict[str, Any], attack_factory: AttackFactory | None = 
     epochs = int(training["epochs"])
     if epochs < 1:
         raise ValueError("epochs must be positive")
+    stop_after = training.get("stop_after_epoch")
+    if stop_after is not None and (type(stop_after) is not int or not 1 <= stop_after <= epochs):
+        raise ValueError("training.stop_after_epoch must be in [1, training.epochs]")
     schedule = dict(config.get("scheduler", {}))
     schedule_name = schedule.pop("name", None)
     if schedule_name == "cosine":
@@ -58,10 +61,13 @@ def run_training(config: dict[str, Any], attack_factory: AttackFactory | None = 
     validation_attack = None
     if method != "erm" or training.get("validate_robust", False):
         evaluation = config.get("evaluation", {})
-        validation_attack = attack_factory(evaluation.get("validation_attack", {
+        validation_config = evaluation.get("validation_attack", {
             "name": "pgd", "eps": evaluation.get("eps", 8 / 255),
             "alpha": 2 / 255, "steps": 10, "norm": "Linf", "random_start": True,
-        }))
+        })
+        if training.get("attack", {}).get("norm") == "L2" and validation_config.get("norm") != "L2":
+            raise ValueError("L2 training requires an explicit L2 validation attack")
+        validation_attack = attack_factory(validation_config)
     train_attack = attack_factory(training["attack"]) if method == "pgd_at" else None
     trainer = Trainer(
         model, train_loader, val_loader, optimizer, scheduler, config,
@@ -77,10 +83,13 @@ def run_training(config: dict[str, Any], attack_factory: AttackFactory | None = 
     }
     restored = manager.restore(
         config["resume"], model, optimizer, scheduler, trainer.scaler, loader_generators=generators,
+        ema=trainer.ema,
     )
+    if stop_after is not None and stop_after <= restored.start_epoch:
+        raise ValueError("training.stop_after_epoch must advance the completed checkpoint")
     best = restored.best_robust_acc
     manager.write_metadata(metadata)
-    for epoch in range(restored.start_epoch, epochs):
+    for epoch in range(restored.start_epoch, stop_after if stop_after is not None else epochs):
         metrics = trainer.train_epoch(epoch)
         checkpoint: Checkpoint = {
             "epoch": epoch,
@@ -92,10 +101,16 @@ def run_training(config: dict[str, Any], attack_factory: AttackFactory | None = 
             "rng_state": capture_rng_state(),
             "metadata": metadata,
         }
+        export = None
+        if trainer.ema is not None:
+            ema_state = trainer.ema.state_dict()
+            checkpoint["ema_state_dict"] = ema_state
+            export = ema_state["module_state_dict"]
         best = manager.save_epoch(
             checkpoint,
             val_clean_acc=metrics["val_clean_acc"] if method == "erm" else None,
             val_robust_acc=metrics["val_robust_acc"] if method != "erm" else None,
             loader_generators=generators,
+            export_model_state_dict=export,
         )
         logger.log("train_epoch", epoch=epoch, **metrics, best_robust_acc=best)

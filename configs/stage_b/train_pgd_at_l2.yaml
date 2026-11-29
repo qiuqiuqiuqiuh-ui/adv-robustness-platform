@@ -1,0 +1,46 @@
+smoke: false
+device: auto
+seed: 42
+model:
+  name: resnet18_cifar
+  num_classes: 10
+  normalized: true
+data:
+  batch_size: 128
+  num_workers: 2
+  val_size: 5000
+  augment: true
+  download: false
+training:
+  method: pgd_at
+  epochs: 100
+  use_amp: true
+  attack:
+    name: pgd
+    norm: L2
+    eps: 0.5
+    alpha: 0.125
+    steps: 10
+    random_start: true
+    restarts: 1
+optimizer:
+  name: sgd
+  lr: 0.1
+  momentum: 0.9
+  weight_decay: 0.0005
+scheduler:
+  name: cosine
+evaluation:
+  norm: L2
+  eps: 0.5
+  alpha: 0.1
+  autoattack: true
+  autoattack_batch_size: 128
+  validation_attack:
+    name: pgd
+    norm: L2
+    eps: 0.5
+    alpha: 0.125
+    steps: 10
+    random_start: true
+    restarts: 1
