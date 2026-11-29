@@ -101,3 +101,5 @@ python "scripts/aggregate_results.py" --reports-dir "reports" --output-dir "outp
 Google Drive 报告目录依次为 `reports/cifar10_erm`、`reports/cifar10_pgd_at` 和 `reports/cifar10_trades`。实测使用 PyTorch `2.14.1+cu130`、CUDA 13.0 和 AutoAttack 固定提交 `a39220048b3c9f2cca9a4d3a54604793c68eca7e`。ERM 在 T4 上完成训练和评测。PGD-AT 在 T4 上完成前 24 轮，在 A100 上续训和评测。TRADES 在 A100 上完成训练和评测。
 
 [汇总表 Markdown](docs/benchmark/comparison_table.md) · [汇总表 CSV](docs/benchmark/comparison_table.csv)
+
+[训练动态、校准与对抗样例](docs/benchmark/analysis.md)
