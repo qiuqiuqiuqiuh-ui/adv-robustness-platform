@@ -136,6 +136,7 @@ def _provenance(
             training_gpu_name=training.get("gpu_name"), training_git_dirty=training.get("git_dirty"),
             training_torch_version=training.get("torch_version"),
             training_cuda_version=training.get("cuda_version"),
+            ema_weights_exported=training.get("ema_weights_exported", False),
         )
     return recorded
 

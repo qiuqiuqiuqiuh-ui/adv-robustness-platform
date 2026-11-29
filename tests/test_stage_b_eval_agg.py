@@ -2,6 +2,7 @@ import csv
 import hashlib
 import json
 import runpy
+import shutil
 import sys
 from copy import deepcopy
 from pathlib import Path
@@ -220,10 +221,10 @@ def _cohort_manifest(tmp_path, pareto=False):
     return path, manifest
 
 
-def _aggregate_cli(module, manifest, output, monkeypatch):
+def _aggregate_cli(module, manifest, output, monkeypatch, *flags):
     script = Path(__file__).resolve().parents[1] / "scripts" / f"{module}.py"
     monkeypatch.setattr(sys, "argv", [str(script), "--manifest", str(manifest),
-                                    "--output-dir", str(output)])
+                                    "--output-dir", str(output), *flags])
     runpy.run_path(str(script), run_name="__main__")
 
 
@@ -293,6 +294,82 @@ def test_pareto_cli_keeps_tied_nondominated_points(tmp_path, monkeypatch):
     assert (output / "trades_beta_pareto.png").is_file()
 
 
+def test_l2_aggregation_requires_reused_erm_and_l2_validation(tmp_path, monkeypatch):
+    manifest_path, multiseed = _cohort_manifest(tmp_path)
+    manifest = {"schema_version": 1, "kind": "l2", "required_seed": 42, "runs": []}
+    for row in multiseed["runs"]:
+        if row["seed"] != 42:
+            continue
+        base = tmp_path / row["report"]
+        report = json.loads(base.read_text(encoding="utf-8"))
+        report["metadata"]["config"]["evaluation"].update(norm="L2", eps=0.5)
+        report["robust_acc"]["fgm_l2"] = report["robust_acc"].pop("fgsm")
+        report["epsilon_curves"]["pgd20"][1]["epsilon"] = 0.5
+        if row["method"] == "erm":
+            manifest["erm_linf_report"] = base.name
+        else:
+            attack = {"norm": "L2", "eps": 0.5}
+            report["metadata"]["config"]["training"]["attack"] = attack
+            cfg = report["provenance"]["training_config"]
+            cfg["training"]["attack"] = attack
+            cfg["evaluation"]["validation_attack"] = attack
+        target = tmp_path / f"l2-{base.name}"
+        target.write_text(json.dumps(report), encoding="utf-8")
+        manifest["runs"].append({**row, "report": target.name})
+    manifest_path.write_text(yaml.safe_dump(manifest), encoding="utf-8")
+    output = tmp_path / "l2"
+    _aggregate_cli("aggregate_ablations", manifest_path, output, monkeypatch, "--kind", "l2")
+    csv_bytes = (output / "l2_comparison.csv").read_bytes()
+    assert b"\r" not in csv_bytes and b"fgm_l2" in csv_bytes
+    assert (output / "l2_robustness_curves.png").is_file()
+    target = tmp_path / manifest["runs"][0]["report"]
+    report = json.loads(target.read_text(encoding="utf-8"))
+    report["provenance"]["checkpoint_sha256"] = "f" * 64
+    target.write_text(json.dumps(report), encoding="utf-8")
+    with pytest.raises(ValueError, match="reuse the checkpoint"):
+        read_cohort(manifest_path, "l2", 10000)
+    report["provenance"]["checkpoint_sha256"] = "0" * 64
+    target.write_text(json.dumps(report), encoding="utf-8")
+    target = tmp_path / manifest["runs"][1]["report"]
+    report = json.loads(target.read_text(encoding="utf-8"))
+    report["provenance"]["training_config"]["evaluation"]["validation_attack"]["norm"] = "Linf"
+    target.write_text(json.dumps(report), encoding="utf-8")
+    with pytest.raises(ValueError, match="training and validation attacks"):
+        read_cohort(manifest_path, "l2", 10000)
+
+
+def test_ema_aggregation_checks_export_and_matches_baseline(tmp_path, monkeypatch):
+    manifest_path, multiseed = _cohort_manifest(tmp_path)
+    manifest = {"schema_version": 1, "kind": "ema", "required_seed": 42, "runs": []}
+    for row in multiseed["runs"]:
+        if row["seed"] != 42 or row["method"] == "erm":
+            continue
+        report = json.loads((tmp_path / row["report"]).read_text(encoding="utf-8"))
+        manifest["runs"].append({**row, "ema": False})
+        averaging = {"enabled": True, "decay": 0.999, "warmup": True}
+        report["metadata"]["config"]["training"]["ema"] = averaging
+        provenance = report["provenance"]
+        provenance["training_config"]["training"]["ema"] = averaging
+        provenance["ema_weights_exported"] = True
+        provenance["checkpoint_sha256"] = f"{100 + len(manifest['runs']):064x}"
+        report["robust_acc"]["autoattack"] += 0.025
+        target = tmp_path / f"ema-{row['report']}"
+        target.write_text(json.dumps(report), encoding="utf-8")
+        manifest["runs"].append({**row, "report": target.name, "ema": True})
+    manifest_path.write_text(yaml.safe_dump(manifest), encoding="utf-8")
+    output = tmp_path / "ema"
+    _aggregate_cli("aggregate_ablations", manifest_path, output, monkeypatch, "--kind", "ema")
+    csv_bytes = (output / "ema_comparison.csv").read_bytes()
+    assert b"\r" not in csv_bytes and csv_bytes.count(b",2.50000000") == 2
+    assert b"\r" not in (output / "ema_comparison.md").read_bytes()
+    target = tmp_path / manifest["runs"][1]["report"]
+    report = json.loads(target.read_text(encoding="utf-8"))
+    report["provenance"]["ema_weights_exported"] = False
+    target.write_text(json.dumps(report), encoding="utf-8")
+    with pytest.raises(ValueError, match="exported weights disagree"):
+        read_cohort(manifest_path, "ema", 10000)
+
+
 def test_kaggle_installs_pinned_autoattack_after_robustbench(tmp_path):
     path = Path(__file__).resolve().parents[1] / "notebooks" / "kaggle_stage_b_runner.ipynb"
     notebook = json.loads(path.read_text(encoding="utf-8"))
@@ -310,6 +387,71 @@ def test_kaggle_installs_pinned_autoattack_after_robustbench(tmp_path):
     assert calls[2][-1] == "requirements-robustbench.txt"
     assert calls[3] == ("-m", "pip", "install", "--no-deps", "-r", "requirements-autoattack.txt")
     assert calls[4] == ("-c", "from robustbench.utils import load_model")
+
+
+@pytest.mark.parametrize("completed", [True, False])
+def test_kaggle_l2_uses_completed_erm_checkpoint_and_separate_report(tmp_path, monkeypatch, completed):
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    repo = Path(__file__).resolve().parents[1]
+    path = repo / "notebooks" / "kaggle_stage_b_runner.ipynb"
+    notebook = json.loads(path.read_text(encoding="utf-8"))
+    cells = {cell["id"]: "".join(cell["source"]) for cell in notebook["cells"]}
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    previous = tmp_path / "previous version"
+    namespace = {
+        "sys": sys, "Path": Path, "json": json, "yaml": yaml, "hashlib": hashlib,
+        "shutil": shutil, "repo_dir": repo, "scratch": scratch,
+        "torch": SimpleNamespace(__version__="2.6.0", version=SimpleNamespace(cuda="12.4"),
+                                 cuda=SimpleNamespace(is_available=lambda: True, device_count=lambda: 1,
+                                                      get_device_name=lambda _: "T4")),
+        "torchvision": SimpleNamespace(__version__="0.21.0"),
+        "CONFIG": "configs/cifar10_erm.yaml", "EXP_ID": "stageb-linf-base-erm-s42",
+        "SEED": 42, "COMMIT_SHA": "e" * 40, "STOP_AFTER_EPOCH": None, "RUN_MODE": "eval_only",
+        "EVAL_NORM": "L2", "EVAL_CHECKPOINT": None, "INSTALL_DEPS": False, "MAX_SAMPLES": 10000,
+        "RECORD_PROVENANCE": False, "PREVIOUS_OUTPUT_ROOT": previous,
+        "output_root": tmp_path / "output", "data_dir": tmp_path / "data",
+    }
+    exec(cells["stage-b-prepare"], namespace)
+    exec(cells["stage-b-run"], namespace)
+    calls = []
+    namespace["run_project"] = lambda *args: calls.append(args)
+    namespace["prepare_data"] = lambda: None
+    experiment = namespace["EXP_ID"]
+    checkpoint = {
+        "epoch": 97, "model_state_dict": {}, "optimizer_state_dict": {},
+        "scheduler_state_dict": None, "best_robust_acc": None, "rng_state": capture_rng_state(),
+        "metadata": {"git_commit": namespace["COMMIT_SHA"], "seed": 42},
+    }
+    checkpoint_dir = previous / "checkpoints" / experiment
+    paths = [checkpoint_dir / "best_clean.pt", checkpoint_dir / "latest.pt"]
+    save_checkpoint(paths[0], checkpoint)
+    save_checkpoint(paths[1], {**checkpoint, "epoch": 99 if completed else 98})
+    source_manifest = {**namespace["identity"], "files": {
+        file.relative_to(previous).as_posix(): hashlib.sha256(file.read_bytes()).hexdigest()
+        for file in paths
+    }}
+    source = previous / "manifests" / f"{experiment}.json"
+    source.parent.mkdir()
+    source.write_text(json.dumps(source_manifest), encoding="utf-8")
+    if not completed:
+        with pytest.raises(ValueError, match="completed training checkpoint"):
+            namespace["run_experiment"]()
+        assert not calls
+        return
+    namespace["run_experiment"]()
+    assert len(calls) == 1
+    args = calls[0]
+    assert args[0] == "scripts/evaluate.py" and "--record-provenance" in args
+    assert Path(args[args.index("--resume") + 1]).name == "best_clean.pt"
+    assert args[args.index("--report-dir") + 1].endswith(f"{experiment}-l2")
+    evaluated_config = Path(args[args.index("--config") + 1])
+    effective = yaml.safe_load(evaluated_config.read_text(encoding="utf-8"))
+    assert effective["training"] == namespace["effective"]["training"]
+    assert effective["evaluation"]["norm"] == "L2" and effective["evaluation"]["eps"] == 0.5
+    manifest = json.loads(namespace["manifest_path"].read_text(encoding="utf-8"))
+    assert manifest["config_sha256"] == source_manifest["config_sha256"]
+    assert manifest["evaluation_config_sha256"] == hashlib.sha256(evaluated_config.read_bytes()).hexdigest()
 
 
 def test_cloud_notebook_sources_are_executable_and_colab_passes_seed(tmp_path):

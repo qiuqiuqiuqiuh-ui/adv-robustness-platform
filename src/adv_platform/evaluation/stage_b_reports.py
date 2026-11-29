@@ -16,6 +16,7 @@ from adv_platform.utils.config import load_config
 
 METHODS = ("erm", "pgd_at", "trades")
 METHOD_LABELS = {"erm": "Standard ERM", "pgd_at": "PGD-AT", "trades": "TRADES"}
+RunKey = tuple[str, int, float | bool | None]
 
 
 @dataclass(frozen=True)
@@ -28,6 +29,7 @@ class Observation:
     metrics: dict[str, float]
     curve: list[float]
     warnings: tuple[str, ...]
+    ema: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -57,7 +59,7 @@ def _number(value: object, name: str, lower: float, upper: float = math.inf) -> 
     return float(value)
 
 
-def _identity_values(manifest: dict, kind: str) -> list[tuple[str, int, float | None]]:
+def _identity_values(manifest: dict, kind: str) -> list[RunKey]:
     if manifest["schema_version"] != 1 or manifest["kind"] != kind:
         raise ValueError(f"Expected a version 1 {kind} manifest")
     if kind == "multiseed":
@@ -73,8 +75,14 @@ def _identity_values(manifest: dict, kind: str) -> list[tuple[str, int, float | 
             raise ValueError("required_methods must contain erm, pgd_at and trades")
         return [(method, seed, None) for method, seed in product(METHODS, seeds)]
     seed = manifest["required_seed"]
+    if type(seed) is not int or not 0 <= seed < 2**32:
+        raise ValueError("required_seed must be an integer in [0, 2**32)")
+    if kind == "l2":
+        return [(method, seed, None) for method in METHODS]
+    if kind == "ema":
+        return [(method, seed, enabled) for method, enabled in product(METHODS[1:], (False, True))]
     betas = [_number(value, "required beta", 0) for value in manifest["required_betas"]]
-    if type(seed) is not int or not 0 <= seed < 2**32 or len(betas) < 2 or len(betas) != len(set(betas)):
+    if len(betas) < 2 or len(betas) != len(set(betas)):
         raise ValueError("Pareto manifest needs one integer seed and distinct betas")
     return [("trades", seed, beta) for beta in sorted(betas)]
 
@@ -96,7 +104,7 @@ def _check_weight_config(metadata: dict, provenance: dict, method: str, seed: in
     return training_config, training
 
 
-def _read(path: Path, key: tuple[str, int, float | None], expected: int):
+def _read(path: Path, key: RunKey, expected: int, *, kind: str = ""):
     report = json.loads(path.read_text(encoding="utf-8"))
     metadata, provenance = report["metadata"], report["provenance"]
     if (
@@ -117,7 +125,9 @@ def _read(path: Path, key: tuple[str, int, float | None], expected: int):
         raise ValueError("Training/evaluation SHA, clean source and checkpoint digest are required")
 
     config = metadata["config"]
-    method, seed, beta = key
+    method, seed, setting = key
+    ema = setting if isinstance(setting, bool) else None
+    beta = setting if isinstance(setting, float) else None
     training_config, training = _check_weight_config(metadata, provenance, method, seed, beta)
     if config["model"] != training_config["model"]:
         raise ValueError("evaluation model differs from the training checkpoint")
@@ -128,6 +138,24 @@ def _read(path: Path, key: tuple[str, int, float | None], expected: int):
     l2 = norm == "L2"
     single = "fgm_l2" if l2 else "fgsm"
     budget = _number(evaluation.get("eps", 0.5 if l2 else 8 / 255), "epsilon", 0)
+    if kind in ("l2", "ema") and training["epochs"] != 100:
+        raise ValueError("Stage B ablations require the 100-epoch training schedule")
+    if kind == "l2":
+        if not l2 or budget != 0.5:
+            raise ValueError("The L2 benchmark requires L2 epsilon 0.5")
+        if method != "erm":
+            validation = training_config["evaluation"]["validation_attack"]
+            if any(attack.get("norm") != "L2" or attack.get("eps") != 0.5
+                   for attack in (training["attack"], validation)):
+                raise ValueError("The checkpoint training and validation attacks must use L2 epsilon 0.5")
+    if ema is not None:
+        if l2 or budget != 8 / 255:
+            raise ValueError("The EMA comparison requires Linf epsilon 8/255")
+        averaging = training.pop("ema", {})
+        if averaging.get("enabled", False) is not ema or provenance.get("ema_weights_exported", False) is not ema:
+            raise ValueError("EMA manifest, training setting and exported weights disagree")
+        if ema and (averaging.get("decay") != 0.999 or averaging.get("warmup") is not True):
+            raise ValueError("The EMA comparison requires decay 0.999 and warmup")
     if evaluation.get("autoattack") is not True or not _sha(provenance["autoattack_revision"], 40):
         raise ValueError("A pinned AutoAttack result is required")
     robust = report["robust_acc"]
@@ -173,7 +201,7 @@ def _read(path: Path, key: tuple[str, int, float | None], expected: int):
         "training_epochs": training["epochs"], "use_amp": training.get("use_amp", True),
     }
     variant = {"training": training, "validation": training_config.get("evaluation", {})}
-    return Observation(method, seed, beta, metrics, curve, warnings), protocol, variant, checkpoint_hash
+    return Observation(method, seed, beta, metrics, curve, warnings, ema), protocol, variant, checkpoint_hash
 
 
 def read_cohort(manifest_path: Path, kind: str, expected_samples: int) -> Cohort:
@@ -182,18 +210,32 @@ def read_cohort(manifest_path: Path, kind: str, expected_samples: int) -> Cohort
         raise ValueError("expected_samples must be positive")
     manifest = load_config(manifest_path)
     required = _identity_values(manifest, kind)
+    erm_reference = None
+    if kind == "l2":
+        path = manifest_path.parent / manifest["erm_linf_report"]
+        _, protocol, _, digest = _read(path, ("erm", manifest["required_seed"], None), expected_samples)
+        if protocol["norm"] != "Linf":
+            raise ValueError("The ERM reference report must use Linf")
+        erm_reference = (protocol["training_commit"], digest)
     observations = {}
     hashes = set()
     variants = {}
     reference = None
     for row in manifest["runs"]:
-        beta = _number(row["beta"], "beta", 0) if kind == "trades_beta" else None
-        key = (row["method"], row["seed"], beta)
+        setting = _number(row["beta"], "beta", 0) if kind == "trades_beta" else None
+        if kind == "ema":
+            setting = row["ema"]
+            if type(setting) is not bool:
+                raise ValueError("EMA manifest entries must use true or false")
+        key = (row["method"], row["seed"], setting)
         if type(row["seed"]) is not int or key not in required or key in observations:
             raise ValueError(f"Unexpected or duplicate run {key}")
         path = manifest_path.parent / row["report"]
         try:
-            observed, protocol, variant, digest = _read(path, key, expected_samples)
+            observed, protocol, variant, digest = _read(path, key, expected_samples, kind=kind)
+            if erm_reference is not None and observed.method == "erm":
+                if (protocol["training_commit"], digest) != erm_reference:
+                    raise ValueError("L2 ERM must reuse the checkpoint from the Linf ERM report")
             if reference is None:
                 reference = protocol
             differing = [name for name in protocol if protocol[name] != reference[name]]
@@ -213,13 +255,15 @@ def read_cohort(manifest_path: Path, kind: str, expected_samples: int) -> Cohort
     return Cohort(reference, [observations[key] for key in required])
 
 
-def run_report_cli(description: str, kind: str, write: Callable[[Cohort, Path], None]) -> None:
+def run_report_cli(description: str, kind: str | None, write: Callable[[Cohort, Path], None]) -> None:
     parser = argparse.ArgumentParser(description=description)
+    if kind is None:
+        parser.add_argument("--kind", required=True, choices=("ema", "l2"))
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--expected-samples", type=int, default=10000)
     args = parser.parse_args()
     try:
-        write(read_cohort(args.manifest, kind, args.expected_samples), args.output_dir)
+        write(read_cohort(args.manifest, kind or args.kind, args.expected_samples), args.output_dir)
     except (KeyError, OSError, TypeError, ValueError, AttributeError, YAMLError) as exc:
         parser.error(str(exc))
