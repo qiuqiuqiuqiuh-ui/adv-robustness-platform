@@ -129,6 +129,8 @@ def test_pipeline_writes_report_tables_and_pngs(tmp_path: Path, monkeypatch) -> 
         rows = list(csv.DictReader(stream))
     assert [row["method"] for row in rows] == ["clean", "fgsm", "pgd20", "autoattack"]
     assert "| pgd20 |" in (tmp_path / "summary.md").read_text(encoding="utf-8")
+    for filename in ("eval_report.json", "summary.csv", "summary.md"):
+        assert b"\r\n" not in (tmp_path / filename).read_bytes()
     for filename in ("robustness_curves.png", "adversarial_examples.png"):
         with Image.open(tmp_path / filename) as figure:
             assert figure.width > 300 and figure.info["dpi"][0] == pytest.approx(300, abs=.01)

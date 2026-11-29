@@ -103,7 +103,7 @@ def aggregate_results(
     columns = ("model", "method", "num_samples", "seed", "epsilon",
                *METRICS, "git_commit", "checkpoint")
     with (output_dir / "comparison_table.csv").open("w", encoding="utf-8", newline="") as stream:
-        writer = csv.DictWriter(stream, fieldnames=columns)
+        writer = csv.DictWriter(stream, fieldnames=columns, lineterminator="\n")
         writer.writeheader()
         for method, _, name in RUNS:
             report = reports[name]
@@ -118,7 +118,9 @@ def aggregate_results(
             })
             cells = [f"{values[key]:.2%}" if values[key] is not None else "—" for key in METRICS]
             markdown.append(f"| {name} | {' | '.join(cells)} |")
-    (output_dir / "comparison_table.md").write_text("\n".join(markdown) + "\n", encoding="utf-8")
+    (output_dir / "comparison_table.md").write_text(
+        "\n".join(markdown) + "\n", encoding="utf-8", newline="\n",
+    )
     plot_robustness_curves(
         output_dir / "robustness_curves.png",
         {name: report["epsilon_curves"]["pgd20"] for name, report in reports.items()},
