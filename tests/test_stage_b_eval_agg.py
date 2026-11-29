@@ -5,6 +5,7 @@ import runpy
 import sys
 from copy import deepcopy
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -140,7 +141,20 @@ def test_provenance_and_external_cli(tmp_path, monkeypatch):
     assert report["provenance"]["training_commit"] is None
     assert report["provenance"]["upstream_revision"] == ROBUSTBENCH_REVISION
     assert received == [("fixture", {"dataset": "cifar10", "threat_model": "L2"})]
-    external["model"]["threat_model"] = "Linf"
+
+    model_dir = tmp_path / "model cache"
+    weights = model_dir / "cifar10" / "Linf" / "Carmon2019Unlabeled.pt"
+    weights.parent.mkdir(parents=True)
+    weights.write_bytes(b"upstream weight fixture")
+    external["model"].update(id="Carmon2019Unlabeled", threat_model="Linf", model_dir=str(model_dir))
+    external["evaluation"]["norm"] = "Linf"
+    source.write_text(yaml.safe_dump(external), encoding="utf-8")
+    runpy.run_path(str(script), run_name="__main__")
+    report = json.loads((output / "eval_report.json").read_text(encoding="utf-8"))
+    assert report["provenance"]["checkpoint_sha256"] == hashlib.sha256(weights.read_bytes()).hexdigest()
+    assert report["provenance"]["training_commit"] is None
+
+    external["evaluation"]["norm"] = "L2"
     with pytest.raises(ValueError, match="match evaluation.norm"):
         pipeline.run_external_evaluation(external)
 
@@ -219,7 +233,8 @@ def test_multiseed_cli_writes_matched_pairs(tmp_path, monkeypatch):
                and x["metric"] == "autoattack")
     assert float(erm["mean"]) == pytest.approx(0.31) and float(erm["std"]) == pytest.approx(0.01)
     assert b"\r" not in csv_path.read_bytes()
-    assert "Diagnostics" in (output / "multiseed_table.md").read_text(encoding="utf-8")
+    markdown = (output / "multiseed_table.md").read_bytes()
+    assert b"\r" not in markdown and b"Diagnostics" in markdown
     assert (output / "multiseed_robustness_curves.png").is_file()
 
 
@@ -267,7 +282,27 @@ def test_pareto_cli_keeps_tied_nondominated_points(tmp_path, monkeypatch):
     assert [float(x["beta"]) for x in rows] == [1, 3, 6, 10]
     assert [x["nondominated"] for x in rows] == ["False", "True", "True", "True"]
     assert b"\r" not in csv_path.read_bytes()
+    assert b"\r" not in (output / "trades_beta_pareto.md").read_bytes()
     assert (output / "trades_beta_pareto.png").is_file()
+
+
+def test_kaggle_installs_pinned_autoattack_after_robustbench(tmp_path):
+    path = Path(__file__).resolve().parents[1] / "notebooks" / "kaggle_stage_b_runner.ipynb"
+    notebook = json.loads(path.read_text(encoding="utf-8"))
+    cell = next(c for c in notebook["cells"] if c["id"] == "stage-b-prepare")
+    source = "".join(cell["source"])
+    install_block = source[source.index("if INSTALL_DEPS:"):source.index("\ndef sha256(")]
+    calls = []
+    namespace = {
+        "INSTALL_DEPS": True, "RUN_MODE": "eval_only", "external": True, "scratch": tmp_path,
+        "torch": SimpleNamespace(__version__="2.6.0+cu124"),
+        "torchvision": SimpleNamespace(__version__="0.21.0+cu124"),
+        "effective": {"evaluation": {"autoattack": True}}, "run_project": lambda *args: calls.append(args),
+    }
+    exec(install_block, namespace)
+    assert calls[2][-1] == "requirements-robustbench.txt"
+    assert calls[3] == ("-m", "pip", "install", "--no-deps", "-r", "requirements-autoattack.txt")
+    assert calls[4] == ("-c", "from robustbench.utils import load_model")
 
 
 def test_cloud_notebook_sources_are_executable_and_colab_passes_seed(tmp_path):
