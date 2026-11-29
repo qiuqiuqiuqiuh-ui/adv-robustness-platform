@@ -1,5 +1,6 @@
 """ERM, PGD adversarial training, and TRADES for image classifiers."""
 
+import math
 from collections.abc import Mapping
 from typing import Any, Literal
 
@@ -11,7 +12,9 @@ from torch.optim.lr_scheduler import LRScheduler
 from torch.utils.data import DataLoader
 
 from adv_platform.attacks.base import BaseAttack
+from adv_platform.attacks.gradient import _input_gradient, _l2, _project
 from adv_platform.defenses.base import BaseDefense, EpochMetrics
+from adv_platform.defenses.ema import ModelEMA
 from adv_platform.models.normalization import NormalizedModel
 
 
@@ -60,16 +63,26 @@ class Trainer(BaseDefense):
         self.clip_grad = self.training.get("clip_grad")
         if self.clip_grad is not None and self.clip_grad <= 0:
             raise ValueError("training.clip_grad must be positive")
+        ema = self.training.get("ema", {})
+        self.ema = (
+            ModelEMA(model, float(ema.get("decay", 0.999)), ema.get("warmup", True))
+            if ema.get("enabled", False) else None
+        )
         if self.method == "trades":
             attack = self.training["attack"]
-            if attack.get("norm", "Linf") != "Linf":
-                raise ValueError("TRADES currently supports Linf")
+            self.norm = attack.get("norm", "Linf")
+            if self.norm not in ("Linf", "L2"):
+                raise ValueError("TRADES norm must be Linf or L2")
             self.eps = float(attack["eps"])
             self.alpha = float(attack["alpha"])
             self.steps = int(attack["steps"])
             self.beta = float(self.training["beta"])
-            if not 0 <= self.eps <= 1 or not 0 < self.alpha <= 1 or self.steps < 1:
-                raise ValueError("TRADES requires eps in [0,1], alpha in (0,1], and positive steps")
+            maximum = 1 if self.norm == "Linf" else math.inf
+            if not (
+                math.isfinite(self.eps) and 0 <= self.eps <= maximum
+                and math.isfinite(self.alpha) and 0 < self.alpha <= maximum and self.steps >= 1
+            ):
+                raise ValueError("TRADES requires finite nonnegative eps, positive alpha and steps")
             if not 0 <= self.beta < float("inf"):
                 raise ValueError("TRADES beta must be finite and nonnegative")
 
@@ -81,17 +94,19 @@ class Trainer(BaseDefense):
         with BaseAttack.attack_context(self.model):
             with torch.no_grad():
                 clean_logits = self.model(origin)
-                delta = (0.001 * torch.randn_like(origin)).clamp(-self.eps, self.eps)
-                perturbed = (origin + delta).clamp(0, 1)
+                perturbed = _project(origin, 0.001 * torch.randn_like(origin), self.eps, self.norm)
             for _ in range(self.steps):
                 perturbed = perturbed.detach().requires_grad_(True)
                 objective = trades_kl(self.model(perturbed), clean_logits, reduction="sum")
-                gradient, = torch.autograd.grad(objective, perturbed)
+                gradient = _input_gradient(objective, perturbed)
                 with torch.no_grad():
-                    delta = (perturbed - origin + self.alpha * gradient.sign()).clamp(
-                        -self.eps, self.eps
+                    direction = (
+                        gradient.sign() if self.norm == "Linf"
+                        else gradient / _l2(gradient).clamp_min(1e-12)
                     )
-                    perturbed = (origin + delta).clamp(0, 1)
+                    perturbed = _project(
+                        origin, perturbed - origin + self.alpha * direction, self.eps, self.norm,
+                    )
         return perturbed.detach()
 
     def _pgd_examples(self, images: Tensor, labels: Tensor) -> Tensor:
@@ -130,11 +145,17 @@ class Trainer(BaseDefense):
                 self.scaler.unscale_(self.optimizer)
         if self.clip_grad is not None:
             torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.clip_grad)
+        updated = True
         if self.scaler is None:
             self.optimizer.step()
         else:
+            previous_scale = self.scaler.get_scale() if self.ema is not None else None
             self.scaler.step(self.optimizer)
             self.scaler.update()
+            if previous_scale is not None:
+                updated = self.scaler.get_scale() >= previous_scale
+        if self.ema is not None and updated:
+            self.ema.update(self.model)
         return loss.item(), (logits.detach().argmax(dim=1) == labels).sum().item()
 
     def _validate(self) -> tuple[float, float | None]:
@@ -145,7 +166,8 @@ class Trainer(BaseDefense):
             index = self.device.index
             cuda_devices = [index if index is not None else torch.cuda.current_device()]
         validation_seed = int(self.config["seed"])
-        with torch.random.fork_rng(devices=cuda_devices), BaseAttack.attack_context(self.model):
+        validation_model = self.ema.module if self.ema is not None else self.model
+        with torch.random.fork_rng(devices=cuda_devices), BaseAttack.attack_context(validation_model):
             torch.random.default_generator.manual_seed(validation_seed)
             if cuda_devices:
                 with torch.cuda.device(cuda_devices[0]):
@@ -153,13 +175,13 @@ class Trainer(BaseDefense):
             for images, labels in self.val_loader:
                 images, labels = images.to(self.device), labels.to(self.device)
                 with torch.no_grad():
-                    clean = self.model(images).argmax(dim=1) == labels
+                    clean = validation_model(images).argmax(dim=1) == labels
                 total += len(labels)
                 clean_correct += clean.sum().item()
                 if self.validation_attack is not None:
-                    adversarial = self.validation_attack(self.model, images, labels)
+                    adversarial = self.validation_attack(validation_model, images, labels)
                     with torch.no_grad():
-                        robust = (self.model(adversarial).argmax(dim=1) == labels) & clean
+                        robust = (validation_model(adversarial).argmax(dim=1) == labels) & clean
                     robust_correct += robust.sum().item()
         if total == 0:
             raise ValueError("Validation loader is empty")
