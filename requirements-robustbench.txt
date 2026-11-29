@@ -1,0 +1,2 @@
+# Optional upstream CIFAR model zoo. Preserve the managed runtime's PyTorch.
+robustbench @ git+https://github.com/RobustBench/robustbench.git@78fcc9e48a07a861268f295a777b975f25155964
