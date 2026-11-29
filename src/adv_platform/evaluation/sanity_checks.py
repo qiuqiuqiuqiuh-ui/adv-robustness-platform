@@ -27,12 +27,14 @@ def run_sanity_checks(
         ),
     }
 
-    fgsm, pgd = (results.probes.get(name) for name in ("fgsm", "pgd20"))
-    if fgsm is not None and pgd is not None:
-        gap = pgd["robust_accuracy"] - fgsm["robust_accuracy"]
+    single_key = "fgm_l2" if "fgm_l2" in results.probes else "fgsm"
+    single_name = "FGM-L2" if single_key == "fgm_l2" else "FGSM"
+    single, pgd = (results.probes.get(name) for name in (single_key, "pgd20"))
+    if single is not None and pgd is not None:
+        gap = pgd["robust_accuracy"] - single["robust_accuracy"]
         iterative: SanityCheckResult = {
             "status": "WARN" if gap > tolerance else "PASS",
-            "detail": f"PGD-20 robust accuracy minus FGSM: {gap:.4f}.",
+            "detail": f"PGD-20 robust accuracy minus {single_name}: {gap:.4f}.",
         }
     else:
         iterative = {"status": "WARN", "detail": "Comparable FGSM/PGD-20 results are missing."}

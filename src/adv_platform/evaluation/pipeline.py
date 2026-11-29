@@ -23,13 +23,18 @@ from adv_platform.utils.seed import seed_everything
 
 AttackFactory = Callable[[dict[str, Any]], BaseAttack]
 _DEFAULT_SWEEP = (0, 2 / 255, 4 / 255, 8 / 255, 12 / 255, 16 / 255)
+_L2_SWEEP = (0, 0.25, 0.5, 0.75, 1.0, 1.5)
 
 
 def _build_probes(
     evaluation: dict[str, Any], attack_factory: AttackFactory, seed: int
 ) -> tuple[dict[str, Probe], list[str], dict[float, str]]:
-    eps = float(evaluation.get("eps", 8 / 255))
-    alpha = float(evaluation.get("alpha", 2 / 255))
+    norm = evaluation.get("norm", "Linf")
+    if norm not in ("Linf", "L2"):
+        raise ValueError("evaluation.norm must be Linf or L2")
+    l2 = norm == "L2"
+    eps = float(evaluation.get("eps", 0.5 if l2 else 8 / 255))
+    alpha = float(evaluation.get("alpha", 0.1 if l2 else 2 / 255))
 
     def fgsm(budget: float) -> Probe:
         return Probe(attack_factory({"name": "fgsm", "eps": budget}), budget)
@@ -37,20 +42,28 @@ def _build_probes(
     def pgd(budget: float, step_size: float = alpha) -> Probe:
         return Probe(attack_factory({
             "name": "pgd", "eps": budget, "alpha": step_size, "steps": 20,
-            "norm": "Linf", "random_start": True,
+            "norm": norm, "random_start": True,
             "restarts": evaluation.get("restarts", 1),
-        }), budget)
+        }), budget, norm)
 
-    probes = {"fgsm": fgsm(eps), "pgd20": pgd(eps)}
+    if l2:
+        single = Probe(attack_factory({
+            "name": "pgd", "eps": eps, "alpha": eps or alpha, "steps": 1,
+            "norm": "L2", "random_start": False,
+        }), eps, norm)
+        probes = {"fgm_l2": single, "pgd20": pgd(eps)}
+    else:
+        probes = {"fgsm": fgsm(eps), "pgd20": pgd(eps)}
     benchmark = list(probes)
     if evaluation.get("autoattack", False):
         probes["autoattack"] = Probe(attack_factory({
-            "name": "autoattack", "eps": eps, "norm": "Linf", "seed": seed,
+            "name": "autoattack", "eps": eps, "norm": norm, "seed": seed,
             "batch_size": evaluation.get("autoattack_batch_size", 128),
-        }), eps)
+        }), eps, norm)
         benchmark.append("autoattack")
     sweep = {}
-    for budget in sorted(set(map(float, evaluation.get("epsilon_sweep", _DEFAULT_SWEEP)))):
+    default_sweep = _L2_SWEEP if l2 else _DEFAULT_SWEEP
+    for budget in sorted(set(map(float, evaluation.get("epsilon_sweep", default_sweep)))):
         # Reuse the baseline for its exact value or its five-decimal YAML spelling.
         if budget == eps or (budget > 0 and budget == round(eps, 5)):
             sweep[eps] = "pgd20"
@@ -58,7 +71,7 @@ def _build_probes(
             key = f"sweep_{budget:.17g}"
             probes[key] = pgd(budget)
             sweep[budget] = key
-    large_budget = evaluation.get("large_eps", 0.5)
+    large_budget = evaluation.get("large_eps", 5.0 if l2 else 0.5)
     if large_budget is not None:
         budget = float(large_budget)
         probes["large_budget"] = pgd(budget, max(alpha, budget / 8))
@@ -133,7 +146,10 @@ def run_evaluation(
     report_dir = Path(paths["report_dir"])
     report_path = write_report(report_dir, report, results)
     if curve:
-        plot_robustness_curves(report_dir / "robustness_curves.png", report["epsilon_curves"])
+        plot_robustness_curves(
+            report_dir / "robustness_curves.png", report["epsilon_curves"],
+            norm=evaluation.get("norm", "Linf"),
+        )
     if results.examples is not None:
         plot_examples(report_dir / "adversarial_examples.png", results.examples)
     JsonlLogger(Path(paths["log_dir"]) / "evaluate.jsonl").log(
