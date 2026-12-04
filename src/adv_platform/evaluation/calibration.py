@@ -10,7 +10,9 @@ from torch.nn import functional as F
 
 from adv_platform.data.cifar10 import split_train_val_indices
 
-Method = Literal["clean_ts", "adv_ts", "mix_ts", "ms_ts"]
+Method = Literal["clean_ts", "adv_ts", "mix_ts", "margin_only", "stability_only", "ms_ts"]
+_FEATURES = {"margin_only": ("margin",), "stability_only": ("stability",),
+             "ms_ts": ("margin", "stability")}
 _MAX_LOG_T = math.log(20.0)
 
 
@@ -116,14 +118,19 @@ def probe_neighborhood(
     return logits, instability_from_logits(logits, torch.stack(noisy_logits, dim=1))
 
 
-def _features(logits: Tensor, instability: Tensor | None) -> Tensor:
-    if instability is None or instability.shape != (len(logits),):
-        raise ValueError("MS-TS requires instability with shape [N]")
-    instability = _cpu_float(instability, "instability")
-    if (instability < 0).any() or (instability > 1).any():
-        raise ValueError("instability must be in [0,1]")
-    top = logits.topk(2, dim=1).values
-    return torch.stack((top[:, 0] - top[:, 1], instability), dim=1)
+def _features(logits: Tensor, instability: Tensor | None, names: tuple[str, ...]) -> Tensor:
+    features = []
+    if "margin" in names:
+        top = logits.topk(2, dim=1).values
+        features.append(top[:, 0] - top[:, 1])
+    if "stability" in names:
+        if instability is None or instability.shape != (len(logits),):
+            raise ValueError("This calibration method requires instability with shape [N]")
+        instability = _cpu_float(instability, "instability")
+        if (instability < 0).any() or (instability > 1).any():
+            raise ValueError("instability must be in [0,1]")
+        features.append(instability)
+    return torch.stack(features, dim=1)
 
 
 def _log_temperature(raw: Tensor) -> Tensor:
@@ -137,13 +144,15 @@ class Calibrator:
     coefficients: Tensor
     feature_mean: Tensor | None = None
     feature_scale: Tensor | None = None
+    feature_names: tuple[str, ...] = ()
 
     def _temperatures(self, logits: Tensor, instability: Tensor | None) -> Tensor:
         if self.feature_mean is None:
             raw = self.coefficients[0].expand(len(logits))
         else:
             assert self.feature_scale is not None
-            features = (_features(logits, instability) - self.feature_mean) / self.feature_scale
+            values = _features(logits, instability, self.feature_names)
+            features = (values - self.feature_mean) / self.feature_scale
             raw = self.coefficients[0] + features @ self.coefficients[1:]
         return _log_temperature(raw).exp()
 
@@ -184,7 +193,7 @@ def fit_calibrator(
     adversarial_weight: float = 1.0,
 ) -> Calibrator:
     """Fit on validation data only, pairing clean and PGD-10 caches by ID in mixed fits."""
-    if method not in ("clean_ts", "adv_ts", "mix_ts", "ms_ts"):
+    if method not in ("clean_ts", "adv_ts", "mix_ts", *_FEATURES):
         raise ValueError(f"Unsupported calibration method: {method}")
     if not math.isfinite(adversarial_weight) or adversarial_weight <= 0:
         raise ValueError("adversarial_weight must be finite and positive")
@@ -206,14 +215,15 @@ def fit_calibrator(
             raise ValueError("Mixed fitting requires identical class counts and paired validation labels")
 
     features = mean = scale = None
-    if method == "ms_ts":
-        raw = [_features(values[0], cache.instability) for values, cache in zip(domains, caches)]
+    names = _FEATURES.get(method, ())
+    if names:
+        raw = [_features(values[0], cache.instability, names) for values, cache in zip(domains, caches)]
         pooled = torch.cat(raw, dim=0)
         mean = pooled.mean(dim=0)
         scale = pooled.std(dim=0, correction=0).clamp_min(1e-8)
         features = [(value - mean) / scale for value in raw]
 
-    coefficients = torch.zeros(3 if method == "ms_ts" else 1, dtype=torch.float64, requires_grad=True)
+    coefficients = torch.zeros(1 + len(names), dtype=torch.float64, requires_grad=True)
     optimizer = torch.optim.LBFGS([coefficients], max_iter=80, line_search_fn="strong_wolfe")
     clean_weight = 1.0 / (1.0 + adversarial_weight)
     adv_weight = adversarial_weight / (1.0 + adversarial_weight)
@@ -235,7 +245,7 @@ def fit_calibrator(
     optimizer.step(closure)
     if not torch.isfinite(coefficients).all():
         raise RuntimeError("Temperature fitting did not produce finite coefficients")
-    return Calibrator(coefficients.detach(), mean, scale)
+    return Calibrator(coefficients.detach(), mean, scale, names)
 
 
 def calibration_metrics(logits: Tensor, labels: Tensor, bins: int = 15) -> dict[str, float]:

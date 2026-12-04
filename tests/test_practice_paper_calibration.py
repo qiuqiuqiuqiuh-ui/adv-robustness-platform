@@ -89,6 +89,21 @@ def test_fit_rejects_test_wrong_probe_and_unpaired_ids(cached_domains):
         )
 
 
+def test_v1_feature_ablation_uses_only_the_named_input(cached_domains):
+    validation, clean, adversarial = cached_domains
+    margin = fit_calibrator("margin_only", validation=validation, clean=clean, adversarial=adversarial)
+    stability = fit_calibrator(
+        "stability_only", validation=validation, clean=clean, adversarial=adversarial,
+    )
+    assert margin.coefficients.numel() == stability.coefficients.numel() == 2
+    assert torch.equal(
+        margin.transform(clean.logits), margin.transform(clean.logits, 1 - clean.instability),
+    )
+    repeated = clean.logits[[0, 0, 0, 0]]
+    assert torch.equal(stability.temperatures(repeated, clean.instability),
+                       stability.temperatures(clean.logits, clean.instability))
+
+
 def test_official_training_validation_indices_exclude_fitting_training_ids():
     validation = ValidationSplit.cifar10(seed=43)
     train, val = split_train_val_indices(50000, seed=43)

@@ -64,6 +64,18 @@ python "scripts/aggregate_results.py" --reports-dir "reports" --output-dir "outp
 
 汇总脚本核对样本数、提交、随机种子、攻击预算和 epsilon 网格，生成 `comparison_table.md`、`comparison_table.csv` 和 300 DPI 的 `robustness_curves.png`。发布结果时将表格和图与对应提交及三个实验目录一起记录。
 
+## CIFAR-10 校准缓存
+
+`scripts/extract_calibration_cache.py` 从已有权重提取 logits、标签、样本索引和局部概率变化。验证域对应 CIFAR-10 训练集内按训练 seed 划出的 5,000 张验证图像。测试域默认覆盖官方 10,000 张图像。`--group base` 提取基础域，`--group strong` 提取 AutoAttack 域，`--group all` 提取两者。运行 AutoAttack 域前按 `requirements-autoattack.txt` 安装固定版本。
+
+准备 JSON 清单，顶层为 `schema_version: 1` 与 `models`。在 `models` 下为每个模型指定 ID，并提供 `weight`（清单目录下的相对路径）、`checkpoint_sha256`、完整 `training_commit`、整数 `training_seed`、`norm`（`Linf` 或 `L2`）和 `model_config`（训练 YAML 中的 `model`）。可选 `transfer_proxy` 为清单中的另一个模型 ID，指定后会额外提取迁移评测域。
+
+```bash
+python scripts/extract_calibration_cache.py --model-manifest models.json --data ./data --output outputs/calibration --group all
+```
+
+每个模型及评测域生成 `values.pt` 和 `manifest.json`。重跑时脚本核对协议与文件哈希后复用已有缓存。
+
 ## 科研与复现约束
 
 - 训练和评测都接收 `[0, 1]` 像素。归一化在模型内部执行，扰动预算在像素空间定义。
