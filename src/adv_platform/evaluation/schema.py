@@ -50,6 +50,7 @@ class _OptionalMetrics(TypedDict, total=False):
     clean_metrics: Metrics
     probe_metrics: dict[str, ProbeMetrics]
     provenance: EvaluationProvenance
+    evaluation_resume: dict[str, Any]
 
 
 class EvaluationReport(_OptionalMetrics):

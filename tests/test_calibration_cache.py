@@ -6,7 +6,15 @@ import torch
 from torch import nn
 from torch.utils.data import TensorDataset
 
-from scripts.extract_calibration_cache import Domain, domains, extract, model_inputs
+from scripts.extract_calibration_cache import (
+    MODEL_IDS,
+    NORMS,
+    PARTNERS,
+    Domain,
+    domains,
+    extract,
+    model_inputs,
+)
 
 
 def test_manifest_verifies_weights_and_declared_transfer_proxy(tmp_path):
@@ -19,7 +27,8 @@ def test_manifest_verifies_weights_and_declared_transfer_proxy(tmp_path):
     data = {"schema_version": 1, "models": {"example": {**model, "transfer_proxy": "peer"}, "peer": model}}
     manifest = tmp_path / "models.json"
     manifest.write_text(json.dumps(data), encoding="utf-8")
-    models = model_inputs(manifest)
+    models, paper_v1 = model_inputs(manifest)
+    assert not paper_v1
     assert models["example"].training_seed == 43
     assert models["example"].transfer_proxy == "peer"
     transfer = [d for d in domains("Linf", "all", 7, 5, models["example"].transfer_proxy) if d.proxy]
@@ -28,6 +37,36 @@ def test_manifest_verifies_weights_and_declared_transfer_proxy(tmp_path):
     weight.write_bytes(b"modified")
     with pytest.raises(ValueError, match="checksum"):
         model_inputs(manifest)
+
+
+def test_frozen_paper_manifest_keeps_all_forty_cache_domains(tmp_path):
+    weight = tmp_path / "model.pt"
+    weight.write_bytes(b"fixture")
+    models = {
+        model: {
+            "weight": weight.name,
+            "checkpoint_sha256": hashlib.sha256(b"fixture").hexdigest(),
+            "report_sha256": "b" * 64,
+            "drive_source": f"archive/{model}.pt",
+            "training_commit": "a" * 40,
+            "training_seed": 42,
+            "norm": NORMS[model],
+            "model_config": {},
+        }
+        for model in MODEL_IDS
+    }
+    manifest = tmp_path / "paper.json"
+    manifest.write_text(json.dumps({"schema_version": 1, "models": models}), encoding="utf-8")
+    refs, paper_v1 = model_inputs(manifest)
+    assert paper_v1
+    assert {model: ref.transfer_proxy for model, ref in refs.items()} == PARTNERS
+    all_domains = [
+        domain
+        for ref in refs.values()
+        for domain in domains(ref.norm, "all", 10000, 2000, ref.transfer_proxy)
+    ]
+    assert len(all_domains) == 40
+    assert [domain.n for domain in all_domains if domain.name == "autoattack_native"] == [2000] * 5
 
 
 def test_clean_cpu_extraction_preserves_sample_order():

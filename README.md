@@ -56,6 +56,15 @@ $projectPython = ".\.venv\Scripts\python.exe"
 
 从上到下执行 Notebook。训练通过 `--resume auto` 在同一个 `EXP_ID` 下续训。评测时保留 `EVAL_CHECKPOINT = ""` 以按方法选模。可先用 `MAX_SAMPLES = 1000` 检查评测链路，正式表格使用 `MAX_SAMPLES = None` 的完整 10,000 张测试图像。
 
+需要分段完成正式评测时，可给 `scripts/evaluate.py` 追加
+`--evaluation-state /path/on/drive/evaluation.pt --max-batches 4`。
+每个完整 batch 的全部攻击完成后，程序将累计正确数、损失、ECE 分箱和示例原子保存；
+到达本次 batch 上限后正常暂停，不生成部分正式报告。再次执行同一命令会恢复进度，
+直到覆盖完整测试范围才输出报告。省略 `--max-batches` 可持续运行并保留逐 batch 断点。
+断点绑定权重哈希、源码提交、协议、数据范围、batch 大小、seed 和 GPU/软件环境；
+不兼容环境或损坏断点会报错。使用固定顺序、无随机增强的测试集，保留同一断点路径，
+不要同时启动多个写入该路径的评测。Colab 的断点路径须位于已挂载的 Google Drive。
+
 三份报告齐备后，将 Drive 的 `reports/` 目录路径传给汇总 CLI。以下命令从仓库根目录执行。Colab 的 Drive 路径为 `/content/drive/MyDrive/adv-robustness-exp/reports`。
 
 ```powershell

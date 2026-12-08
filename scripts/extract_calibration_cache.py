@@ -25,6 +25,9 @@ SIGMAS = (0.01, 0.02, 0.04)
 REPEATS = 4
 BUDGET = {"Linf": (8 / 255, 2 / 255), "L2": (0.5, 0.1)}
 AA_REVISION = "a39220048b3c9f2cca9a4d3a54604793c68eca7e"
+MODEL_IDS = ("M1", "M2", "M3", "M4", "M5")
+PARTNERS = {"M1": "M2", "M2": "M3", "M3": "M2", "M4": "M5", "M5": "M4"}
+NORMS = {model: "Linf" if model in ("M1", "M2", "M3") else "L2" for model in MODEL_IDS}
 
 
 @dataclass(frozen=True)
@@ -55,17 +58,24 @@ def sha256(path: Path) -> str:
     return checksum.hexdigest()
 
 
-def model_inputs(manifest: Path) -> dict[str, ModelInput]:
-    """Verify model identities and checkpoint bytes before loading any weights."""
-    data = json.loads(manifest.read_text(encoding="utf-8"))
+def model_inputs(manifest: Path) -> tuple[dict[str, ModelInput], bool]:
+    """Verify checkpoint bytes and identify frozen paper-v1 manifests."""
+    data = json.loads(manifest.read_text(encoding="utf-8-sig"))
     models = data["models"]
     if data["schema_version"] != 1 or not isinstance(models, dict) or not models:
         raise ValueError("Expected a schema-version 1 manifest with at least one model")
+    # The frozen Colab inputs identify each archived report and its Drive source.
+    paper_v1 = set(models) == set(MODEL_IDS) and all(
+        "report_sha256" in spec and "drive_source" in spec for spec in models.values()
+    )
     result = {}
     for model, spec in models.items():
         relative_weight = Path(spec["weight"])
         weight = (manifest.parent / relative_weight).resolve()
-        proxy = spec.get("transfer_proxy")
+        proxy = PARTNERS[model] if paper_v1 else spec.get("transfer_proxy")
+        if paper_v1 and (spec["training_seed"] != 42 or spec["norm"] != NORMS[model]
+                         or spec.get("transfer_proxy", proxy) != proxy):
+            raise ValueError(f"Frozen paper-v1 model has a different protocol: {model}")
         if (re.fullmatch(r"[A-Za-z0-9_-]+", model) is None
             or relative_weight.is_absolute() or not weight.is_relative_to(manifest.parent.resolve())
             or spec["norm"] not in BUDGET or type(spec["training_seed"]) is not int
@@ -75,7 +85,20 @@ def model_inputs(manifest: Path) -> dict[str, ModelInput]:
             raise ValueError(f"Invalid model manifest entry or checkpoint checksum for {model}")
         result[model] = ModelInput(weight, spec["checkpoint_sha256"], spec["training_commit"],
                                    spec["training_seed"], spec["norm"], spec["model_config"], proxy)
-    return result
+    return result, paper_v1
+
+
+def archived_paper_inputs(root: Path) -> dict[str, ModelInput]:
+    from paper_v1_evidence import verified_reports
+
+    return {
+        entry.model: ModelInput(
+            entry.weight, digest, raw["provenance"]["training_commit"], 42,
+            entry.norm, raw["metadata"]["config"]["model"], PARTNERS[entry.model],
+        )
+        for entry, raw, _, digest in verified_reports(root)
+        if entry.group in ("K1", "K3") and (entry.model, entry.norm) != ("M1", "L2")
+    }
 
 
 def pgd(norm: str, steps: int) -> dict:
@@ -172,18 +195,25 @@ def extract(model, source, dataset, ids, domain, device, batch_size):
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model-manifest", type=Path, required=True)
+    sources = parser.add_mutually_exclusive_group(required=True)
+    sources.add_argument("--model-manifest", type=Path)
+    sources.add_argument("--root", type=Path, help="Read accepted paper-v1 inputs from a local archive")
     parser.add_argument("--data", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--models", nargs="+", help="Model IDs to extract; defaults to all manifest entries")
     parser.add_argument("--group", choices=("base", "strong", "all"), default="base")
     parser.add_argument("--test-size", type=int, default=10000)
-    parser.add_argument("--aa-size", type=int, help="AutoAttack sample count; defaults to --test-size")
+    parser.add_argument("--aa-size", type=int,
+                        help="AutoAttack sample count; defaults to --test-size (paper v1: 2000)")
     parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--autoattack-site", type=Path)
     args = parser.parse_args()
-    aa_size = args.test_size if args.aa_size is None else args.aa_size
+    refs, paper_v1 = model_inputs(args.model_manifest) if args.model_manifest else (
+        archived_paper_inputs(args.root), True
+    )
+    default_aa_size = 2000 if paper_v1 else args.test_size
+    aa_size = default_aa_size if args.aa_size is None else args.aa_size
     if not (0 < aa_size <= args.test_size <= 10000 and args.batch_size > 0):
         parser.error("Require 0 < aa-size <= test-size <= 10000 and positive batch size")
     if args.autoattack_site:
@@ -196,8 +226,7 @@ def main() -> None:
     if device.type == "cuda":
         torch.backends.cudnn.allow_tf32 = False
         torch.backends.cuda.matmul.allow_tf32 = False
-    refs = model_inputs(args.model_manifest)
-    selected = args.models or list(refs)
+    selected = args.models or (MODEL_IDS if paper_v1 else list(refs))
     if missing := set(selected) - refs.keys():
         parser.error(f"Unknown manifest model IDs: {', '.join(sorted(missing))}")
     train, test = (datasets.CIFAR10(args.data, train=part, transform=transforms.ToTensor())
