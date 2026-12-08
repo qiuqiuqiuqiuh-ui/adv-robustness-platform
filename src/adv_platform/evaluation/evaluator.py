@@ -4,15 +4,21 @@ from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from hashlib import blake2b
+from pathlib import Path
 from time import perf_counter
-from typing import TypedDict
+from typing import Any, TypedDict
 
 import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, SequentialSampler
 
 from adv_platform.attacks.base import BaseAttack
+from adv_platform.evaluation.resume import (
+    EvaluationPaused,
+    load_evaluation_state,
+    save_evaluation_state,
+)
 from adv_platform.utils.seed import capture_rng_state, restore_rng_state, seed_everything
 
 
@@ -171,21 +177,79 @@ def evaluate_model(
     example_probe: str | None = None,
     example_count: int = 4,
     seed: int | None = None,
+    checkpoint_path: str | Path | None = None,
+    checkpoint_identity: dict[str, Any] | None = None,
+    max_batches: int | None = None,
 ) -> Results:
-    """Evaluate [B,C,H,W] pixels and [B] labels using paired, identical batches."""
+    """Evaluate paired [B,C,H,W] float pixels / [B] int64 labels.
+
+    Optional snapshots require deterministic sequential data and a caller-supplied
+    identity binding weights, dataset, attack configuration, code and runtime.
+    A batch is committed only after every probe succeeds. A bounded invocation
+    raises EvaluationPaused without returning a partial Results object.
+    """
     if max_samples is not None and max_samples < 1:
         raise ValueError("max_samples must be positive")
     if ece_bins < 1 or example_count < 1:
         raise ValueError("ece_bins and example_count must be positive")
+    if max_batches is not None and (max_batches < 1 or checkpoint_path is None):
+        raise ValueError("max_batches requires a positive limit and checkpoint_path")
     clean = _Accumulator(ece_bins)
     observed = {name: _ProbeStats(_Accumulator(ece_bins)) for name in probes}
     example_batches: list[tuple[Tensor, ...]] = []
     remaining_examples = example_count
     if seed is None:
         seed = torch.initial_seed()
+    start_batch = 0
+    target = None
+    snapshot_path = Path(checkpoint_path) if checkpoint_path is not None else None
+    identity = None
+    if snapshot_path is not None:
+        if not checkpoint_identity:
+            raise ValueError("Resumable evaluation requires checkpoint_identity")
+        if (not isinstance(loader.sampler, SequentialSampler) or loader.drop_last
+                or loader.batch_size is None):
+            raise ValueError("Resumable evaluation requires fixed sequential batches, no drop_last")
+        target = min(len(loader.dataset), max_samples or len(loader.dataset))
+        identity = {
+            "caller": checkpoint_identity, "target": target, "dataset_size": len(loader.dataset),
+            "batch_size": loader.batch_size, "seed": seed, "ece_bins": ece_bins,
+            "example_probe": example_probe, "example_count": example_count,
+            "probes": [(name, probe.eps, probe.norm) for name, probe in probes.items()],
+        }
+        if snapshot_path.exists():
+            state = load_evaluation_state(snapshot_path)
+            if state.get("identity") != identity:
+                raise ValueError("Evaluation checkpoint identity mismatch; refusing mixed results")
+            start_batch = state["next_batch"]
+            if (type(start_batch) is not int or not 0 <= start_batch <= len(loader)
+                    or state["clean"]["count"] != min(start_batch * loader.batch_size, target)):
+                raise ValueError("Invalid evaluation checkpoint coverage")
+            clean.__dict__.update(state["clean"])
+            for name, stats in observed.items():
+                saved = state["observed"][name]
+                stats.classes.__dict__.update(saved["classes"])
+                for key in ("robust_correct", "elapsed", "batches", "peak_bytes", "valid"):
+                    setattr(stats, key, saved[key])
+                if (stats.classes.count != clean.count or stats.batches != start_batch
+                        or not 0 <= stats.robust_correct <= clean.correct):
+                    raise ValueError("Inconsistent evaluation checkpoint probe coverage")
+            for accumulator in [clean, *(stats.classes for stats in observed.values())]:
+                if (accumulator.counts.shape != (ece_bins,)
+                        or accumulator.counts.sum().item() != clean.count
+                        or not 0 <= accumulator.correct <= clean.count):
+                    raise ValueError("Invalid evaluation checkpoint metric counts")
+            example_batches = state["example_batches"]
+            remaining_examples = state["remaining_examples"]
+            print(f"EVAL_RESUMED samples={clean.count}/{target} next_batch={start_batch}", flush=True)
 
+    completed_this_run = 0
     with BaseAttack.attack_context(model):
         for batch, (images, labels) in enumerate(loader):
+            if batch < start_batch:
+                continue
+            if max_samples is not None and clean.count >= max_samples:
+                break
             if max_samples is not None:
                 remaining = max_samples - clean.count
                 images, labels = images[:remaining], labels[:remaining]
@@ -213,6 +277,22 @@ def evaluate_model(
                         for tensor in (images, adversarial, labels, logits_clean, logits_adv)
                     ))
                     remaining_examples -= count
+            completed_this_run += 1
+            if snapshot_path is not None:
+                save_evaluation_state(snapshot_path, {
+                    "schema_version": 1, "identity": identity, "next_batch": batch + 1,
+                    "clean": vars(clean),
+                    "observed": {
+                        name: {**vars(stats), "classes": vars(stats.classes)}
+                        for name, stats in observed.items()
+                    },
+                    "example_batches": example_batches, "remaining_examples": remaining_examples,
+                })
+                print(f"EVAL_CHECKPOINT samples={clean.count}/{target} batches={batch + 1}",
+                      flush=True)
+                if (max_batches is not None and completed_this_run >= max_batches
+                        and clean.count < target):
+                    raise EvaluationPaused(clean.count, target, snapshot_path)
             if max_samples is not None and clean.count >= max_samples:
                 break
     if not clean.count:

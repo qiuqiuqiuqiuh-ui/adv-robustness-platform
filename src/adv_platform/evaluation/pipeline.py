@@ -146,6 +146,8 @@ def run_evaluation(
     *,
     max_samples: int | None = None,
     attack_factory: AttackFactory | None = None,
+    checkpoint_path: str | Path | None = None,
+    max_batches: int | None = None,
 ) -> Path:
     """Evaluate exactly the configured test examples and write report artifacts."""
     if not config["model"].get("normalized", True):
@@ -172,6 +174,7 @@ def run_evaluation(
         )
     return _evaluate_loaded(
         model, config, device, str(source), max_samples, attack_factory or build_attack, provenance,
+        checkpoint_path=checkpoint_path, max_batches=max_batches,
     )
 
 
@@ -212,6 +215,7 @@ def run_external_evaluation(
 def _evaluate_loaded(
     model: nn.Module, config: dict[str, Any], device: torch.device, source: str,
     max_samples: int | None, attack_factory: AttackFactory, provenance: EvaluationProvenance | None,
+    *, checkpoint_path: str | Path | None = None, max_batches: int | None = None,
 ) -> Path:
     """Share the CIFAR-10 test loader, probes, metrics and output across weight sources."""
     seed = config["seed"]
@@ -221,15 +225,30 @@ def _evaluate_loaded(
         evaluation = {**evaluation, "max_samples": max_samples}
         config = {**config, "evaluation": evaluation}
     probes, benchmark, sweep = _build_probes(evaluation, attack_factory, seed)
+    metadata = experiment_metadata(config, seed, device)
+    loader = _load_test(config)
+    identity = None
+    if checkpoint_path is not None:
+        if metadata["git_commit"] is None or metadata["git_dirty"]:
+            raise ValueError("Resumable evaluation requires a committed, clean source revision")
+        identity = {
+            "dataset": "cifar10", "split": "test", "model": config["model"],
+            "evaluation": evaluation, "checkpoint_sha256": _sha256(Path(source)),
+            "evaluation_commit": metadata["git_commit"],
+            "torch_version": metadata["torch_version"],
+            "cuda_version": metadata["cuda_version"], "gpu_name": metadata["gpu_name"],
+            "torchvision_version": str(torchvision.__version__),
+            "autoattack_revision": _installed_revision("autoattack"),
+        }
     results = evaluate_model(
-        model, _load_test(config), probes, device=device, max_samples=evaluation.get("max_samples"),
+        model, loader, probes, device=device, max_samples=evaluation.get("max_samples"),
         ece_bins=evaluation.get("ece_bins", 15), example_probe="pgd20", seed=seed,
+        checkpoint_path=checkpoint_path, checkpoint_identity=identity, max_batches=max_batches,
     )
     curve = [
         {"epsilon": budget, "robust_acc": results.probes[key]["robust_accuracy"]}
         for budget, key in sweep.items()
     ]
-    metadata = experiment_metadata(config, seed, device)
     report: EvaluationReport = {
         "clean_acc": results.clean["accuracy"],
         "robust_acc": {name: results.probes[name]["robust_accuracy"] for name in benchmark},
@@ -246,6 +265,13 @@ def _evaluate_loaded(
     if provenance is not None:
         provenance["evaluation_commit"] = metadata["git_commit"]
         report["provenance"] = provenance
+    if checkpoint_path is not None:
+        report["evaluation_resume"] = {
+            "schema_version": 1, "checkpoint_sha256": _sha256(Path(checkpoint_path)),
+            "completed_samples": results.num_samples,
+            "total_batches": (results.num_samples + loader.batch_size - 1) // loader.batch_size,
+            "checkpoint_interval_batches": 1, "batch_size": loader.batch_size,
+        }
     report_dir = Path(paths["report_dir"])
     report_path = write_report(report_dir, report, results)
     if curve:
