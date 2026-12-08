@@ -1,6 +1,7 @@
 """Validate Stage B experiment cohorts before writing statistical summaries."""
 
 import argparse
+import hashlib
 import json
 import math
 import re
@@ -104,8 +105,58 @@ def _check_weight_config(metadata: dict, provenance: dict, method: str, seed: in
     return training_config, training
 
 
-def _read(path: Path, key: RunKey, expected: int, *, kind: str = ""):
-    report = json.loads(path.read_text(encoding="utf-8"))
+def _archive_receipt(report: Path) -> Path | None:
+    """Find a Colab completion receipt in the original evaluation archive layout."""
+    evaluation = report.parent.parent
+    if report.parent.name == "reports" and evaluation.name.startswith("evaluation-"):
+        receipt = evaluation.parent / "evaluation-complete.json"
+        if receipt.is_file():
+            return receipt
+    return None
+
+
+def _check_runtime_lineage(
+    path: Path, report_sha256: str, observed: Observation, protocol: dict, checkpoint_sha256: str,
+) -> None:
+    receipt = json.loads(path.read_text(encoding="utf-8"))
+    identity = receipt["identity"]
+    if (
+        receipt["files"]["reports/eval_report.json"] != report_sha256
+        or receipt["best_sha256"] != checkpoint_sha256
+        or receipt["num_samples"] != protocol["num_samples"]
+        or identity["git_commit"] != protocol["training_commit"]
+        or identity["method"] != observed.method or identity["seed"] != observed.seed
+    ):
+        raise ValueError(f"Completion receipt does not match the report: {path}")
+    if receipt["mixed_training_hardware"] is not False or receipt["formal_same_environment_eligible"] is not True:
+        raise ValueError(f"Completion receipt is ineligible for a same-environment cohort: {path}")
+    if receipt["ready_for_acceptance"] is not True or observed.warnings:
+        raise ValueError(f"Completion receipt or report requires diagnosis before aggregation: {path}")
+
+    runtime = receipt["evaluation_runtime"]
+    recorded = {"gpu": runtime["gpu_name"], "torch": runtime["torch"], "cuda": runtime["cuda"]}
+    if (runtime != identity["runtime"] or runtime["torchvision"] != protocol["evaluation_torchvision"]
+            or any(value != protocol[f"{phase}_{name}"] for name, value in recorded.items()
+                   for phase in ("training", "evaluation"))):
+        raise ValueError(f"Receipt hardware or software disagrees with the report: {path}")
+
+    expected_epoch = 1
+    for segment in receipt["runtime_segments"]:
+        first, last = segment["first_epoch"], segment["last_epoch"]
+        if (type(first) is not int or type(last) is not int or first != expected_epoch
+                or last < first or segment["runtime"] != runtime):
+            raise ValueError(f"Inconsistent training runtime segments in {path}")
+        expected_epoch = last + 1
+    if expected_epoch != protocol["training_epochs"] + 1:
+        raise ValueError(f"Runtime lineage does not cover all training epochs in {path}")
+
+
+def _read(
+    path: Path, key: RunKey, expected: int, *, kind: str = "",
+    receipt: Path | None = None, require_runtime_lineage: bool = False,
+):
+    report_bytes = path.read_bytes()
+    report = json.loads(report_bytes.decode("utf-8"))
     metadata, provenance = report["metadata"], report["provenance"]
     if (
         provenance["schema_version"] != 1 or provenance["dataset"] != "cifar10"
@@ -201,7 +252,13 @@ def _read(path: Path, key: RunKey, expected: int, *, kind: str = ""):
         "training_epochs": training["epochs"], "use_amp": training.get("use_amp", True),
     }
     variant = {"training": training, "validation": training_config.get("evaluation", {})}
-    return Observation(method, seed, beta, metrics, curve, warnings, ema), protocol, variant, checkpoint_hash
+    observed = Observation(method, seed, beta, metrics, curve, warnings, ema)
+    receipt = receipt or _archive_receipt(path)
+    if receipt is not None:
+        _check_runtime_lineage(receipt, hashlib.sha256(report_bytes).hexdigest(), observed, protocol, checkpoint_hash)
+    elif require_runtime_lineage:
+        raise ValueError("A completion receipt is required for runtime lineage")
+    return observed, protocol, variant, checkpoint_hash
 
 
 def read_cohort(manifest_path: Path, kind: str, expected_samples: int) -> Cohort:
@@ -210,6 +267,9 @@ def read_cohort(manifest_path: Path, kind: str, expected_samples: int) -> Cohort
         raise ValueError("expected_samples must be positive")
     manifest = load_config(manifest_path)
     required = _identity_values(manifest, kind)
+    require_runtime_lineage = manifest.get("require_runtime_lineage", False)
+    if type(require_runtime_lineage) is not bool:
+        raise ValueError("require_runtime_lineage must be true or false")
     erm_reference = None
     if kind == "l2":
         path = manifest_path.parent / manifest["erm_linf_report"]
@@ -232,7 +292,11 @@ def read_cohort(manifest_path: Path, kind: str, expected_samples: int) -> Cohort
             raise ValueError(f"Unexpected or duplicate run {key}")
         path = manifest_path.parent / row["report"]
         try:
-            observed, protocol, variant, digest = _read(path, key, expected_samples, kind=kind)
+            receipt = manifest_path.parent / row["completion_receipt"] if "completion_receipt" in row else None
+            observed, protocol, variant, digest = _read(
+                path, key, expected_samples, kind=kind, receipt=receipt,
+                require_runtime_lineage=require_runtime_lineage,
+            )
             if erm_reference is not None and observed.method == "erm":
                 if (protocol["training_commit"], digest) != erm_reference:
                     raise ValueError("L2 ERM must reuse the checkpoint from the Linf ERM report")

@@ -246,6 +246,66 @@ def test_multiseed_cli_writes_matched_pairs(tmp_path, monkeypatch):
     assert (output / "multiseed_robustness_curves.png").is_file()
 
 
+@pytest.mark.parametrize(("mutation", "error"), [
+    ("mixed", "ineligible"), ("hidden_mixed", "Inconsistent training runtime"),
+    ("gap", "Inconsistent training runtime"), ("short", "does not cover all"),
+    ("report_hash", "does not match the report"), ("missing", "receipt is required"),
+    (None, None),
+])
+def test_strict_cohort_checks_receipts_and_continuous_training_lineage(tmp_path, mutation, error):
+    path, manifest = _cohort_manifest(tmp_path)
+    manifest["require_runtime_lineage"] = True
+    runtime = {"gpu_name": "T4", "torch": "2.6", "torchvision": "0.21", "cuda": "12", "device": "cuda:0"}
+    for index, row in enumerate(manifest["runs"]):
+        target = tmp_path / row["report"]
+        report = json.loads(target.read_text(encoding="utf-8"))
+        report["sanity_checks"]["epsilon_monotonicity"]["status"] = "PASS"
+        report_bytes = json.dumps(report).encode()
+        target.write_bytes(report_bytes)
+        receipt = {
+            "identity": {"method": row["method"], "seed": row["seed"], "git_commit": "a" * 40, "runtime": runtime},
+            "num_samples": 10000, "best_sha256": report["provenance"]["checkpoint_sha256"],
+            "ready_for_acceptance": True, "mixed_training_hardware": False,
+            "formal_same_environment_eligible": True, "evaluation_runtime": runtime,
+            "runtime_segments": [{"first_epoch": 1, "last_epoch": 100, "runtime": runtime}],
+            "files": {"reports/eval_report.json": hashlib.sha256(report_bytes).hexdigest()},
+        }
+        if index == 0:
+            if mutation == "missing":
+                continue
+            if mutation == "mixed":
+                receipt["mixed_training_hardware"] = True
+            if mutation == "hidden_mixed":
+                receipt["runtime_segments"] = [
+                    {"first_epoch": 1, "last_epoch": 30, "runtime": {**runtime, "gpu_name": "A100"}},
+                    {"first_epoch": 31, "last_epoch": 100, "runtime": runtime},
+                ]
+            if mutation == "gap":
+                receipt["runtime_segments"][0]["first_epoch"] = 2
+            if mutation == "short":
+                receipt["runtime_segments"][0]["last_epoch"] = 99
+            if mutation == "report_hash":
+                target.write_bytes(report_bytes + b"\n")
+            # Original Colab archive layout is recognized without a separate manifest path.
+            bundle = tmp_path / "experiment"
+            destination = bundle / "evaluation-id" / "reports" / "eval_report.json"
+            destination.parent.mkdir(parents=True)
+            target.rename(destination)
+            row["report"] = destination.relative_to(tmp_path).as_posix()
+            receipt_path = bundle / "evaluation-complete.json"
+        else:
+            receipt_path = tmp_path / f"receipt-{index}.json"
+            row["completion_receipt"] = receipt_path.name
+        receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+
+    path.write_text(yaml.safe_dump(manifest), encoding="utf-8")
+    if error:
+        with pytest.raises(ValueError, match=error):
+            read_cohort(path, "multiseed", 10000)
+    else:
+        assert len(read_cohort(path, "multiseed", 10000).observations) == 9
+
+
 @pytest.mark.parametrize(("mutation", "problem"), [
     ("duplicate", "duplicate"), ("missing", "Missing"), ("sha", "training_commit"),
     ("gpu", "training_gpu"), ("bounds", "bounds"), ("size", "10000"), ("protocol", "Mixed"),
