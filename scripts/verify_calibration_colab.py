@@ -11,7 +11,7 @@ from pathlib import Path
 from zipfile import ZipFile
 
 import torch
-from extract_calibration_cache import MODEL_IDS, NORMS, SIGMAS, domains
+from extract_calibration_cache import MODEL_IDS, NORMS, PARTNERS, SIGMAS, domains
 from paper_v1_evidence import AA_REVISION, read_json, sha256
 from run_calibration_benchmark import benchmark, read_cache
 from torchvision.datasets import CIFAR10
@@ -36,7 +36,7 @@ def unpack(receipt: Path) -> tuple[Path, dict, dict]:
     source = receipt / "results.zip"
     expected = {
         f"{model}/{domain.split}/{domain.name}": (model, domain)
-        for model in MODEL_IDS for domain in domains(model, NORMS[model], "all", 10000, 2000)
+        for model in MODEL_IDS for domain in domains(NORMS[model], "all", 10000, 2000, PARTNERS[model])
     }
     if (seal["status"] != "COMPLETE" or seal["n_caches"] != 40 or set(seal["caches"]) != set(expected)
         or sha256(source) != seal["result_sha256"]):

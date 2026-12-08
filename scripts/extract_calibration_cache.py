@@ -1,8 +1,10 @@
 """Extract fixed CIFAR-10 logits from accepted classifiers without fitting temperatures."""
 
 import argparse
+import hashlib
 import json
 import os
+import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -10,7 +12,6 @@ from time import perf_counter
 
 import torch
 import torchvision
-from paper_v1_evidence import AA_REVISION, read_json, sha256, verified_reports
 from torch.utils.data import DataLoader, Subset
 from torchvision import datasets, transforms
 
@@ -23,6 +24,7 @@ from adv_platform.utils.checkpoint import load_checkpoint
 SIGMAS = (0.01, 0.02, 0.04)
 REPEATS = 4
 BUDGET = {"Linf": (8 / 255, 2 / 255), "L2": (0.5, 0.1)}
+AA_REVISION = "a39220048b3c9f2cca9a4d3a54604793c68eca7e"
 MODEL_IDS = ("M1", "M2", "M3", "M4", "M5")
 PARTNERS = {"M1": "M2", "M2": "M3", "M3": "M2", "M4": "M5", "M5": "M4"}
 NORMS = {model: "Linf" if model in ("M1", "M2", "M3") else "L2" for model in MODEL_IDS}
@@ -42,31 +44,61 @@ class ModelInput:
     weight: Path
     checkpoint_sha256: str
     training_commit: str
+    training_seed: int
     norm: str
     model_config: dict
+    transfer_proxy: str | None
 
 
-def model_inputs(root: Path | None, manifest: Path | None) -> dict[str, ModelInput]:
-    """Verify a staged Colab manifest or the original local acceptance records."""
-    if manifest is not None:
-        data = read_json(manifest)
-        if data["schema_version"] != 1 or set(data["models"]) != set(MODEL_IDS):
-            raise ValueError("Unexpected paper model manifest")
-        result = {}
-        for model, spec in data["models"].items():
-            weight = (manifest.parent / spec["weight"]).resolve()
-            if (not weight.is_relative_to(manifest.parent.resolve())
-                or spec["norm"] != NORMS[model] or spec["training_seed"] != 42
-                or sha256(weight) != spec["checkpoint_sha256"]):
-                raise ValueError(f"Staged inputs do not match the protocol for {model}")
-            result[model] = ModelInput(weight, spec["checkpoint_sha256"], spec["training_commit"],
-                                       spec["norm"], spec["model_config"])
-        return result
-    assert root is not None
-    return {entry.model: ModelInput(entry.weight, digest, raw["provenance"]["training_commit"],
-                                    entry.norm, raw["metadata"]["config"]["model"])
-            for entry, raw, _, digest in verified_reports(root)
-            if entry.group in ("K1", "K3") and not (entry.model == "M1" and entry.norm == "L2")}
+def sha256(path: Path) -> str:
+    checksum = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            checksum.update(block)
+    return checksum.hexdigest()
+
+
+def model_inputs(manifest: Path) -> tuple[dict[str, ModelInput], bool]:
+    """Verify checkpoint bytes and identify frozen paper-v1 manifests."""
+    data = json.loads(manifest.read_text(encoding="utf-8-sig"))
+    models = data["models"]
+    if data["schema_version"] != 1 or not isinstance(models, dict) or not models:
+        raise ValueError("Expected a schema-version 1 manifest with at least one model")
+    # The frozen Colab inputs identify each archived report and its Drive source.
+    paper_v1 = set(models) == set(MODEL_IDS) and all(
+        "report_sha256" in spec and "drive_source" in spec for spec in models.values()
+    )
+    result = {}
+    for model, spec in models.items():
+        relative_weight = Path(spec["weight"])
+        weight = (manifest.parent / relative_weight).resolve()
+        proxy = PARTNERS[model] if paper_v1 else spec.get("transfer_proxy")
+        if paper_v1 and (spec["training_seed"] != 42 or spec["norm"] != NORMS[model]
+                         or spec.get("transfer_proxy", proxy) != proxy):
+            raise ValueError(f"Frozen paper-v1 model has a different protocol: {model}")
+        if (re.fullmatch(r"[A-Za-z0-9_-]+", model) is None
+            or relative_weight.is_absolute() or not weight.is_relative_to(manifest.parent.resolve())
+            or spec["norm"] not in BUDGET or type(spec["training_seed"]) is not int
+            or re.fullmatch(r"[a-f0-9]{40}", spec["training_commit"]) is None
+            or (proxy is not None and (proxy == model or proxy not in models))
+            or sha256(weight) != spec["checkpoint_sha256"]):
+            raise ValueError(f"Invalid model manifest entry or checkpoint checksum for {model}")
+        result[model] = ModelInput(weight, spec["checkpoint_sha256"], spec["training_commit"],
+                                   spec["training_seed"], spec["norm"], spec["model_config"], proxy)
+    return result, paper_v1
+
+
+def archived_paper_inputs(root: Path) -> dict[str, ModelInput]:
+    from paper_v1_evidence import verified_reports
+
+    return {
+        entry.model: ModelInput(
+            entry.weight, digest, raw["provenance"]["training_commit"], 42,
+            entry.norm, raw["metadata"]["config"]["model"], PARTNERS[entry.model],
+        )
+        for entry, raw, _, digest in verified_reports(root)
+        if entry.group in ("K1", "K3") and (entry.model, entry.norm) != ("M1", "L2")
+    }
 
 
 def pgd(norm: str, steps: int) -> dict:
@@ -75,7 +107,7 @@ def pgd(norm: str, steps: int) -> dict:
             "steps": steps, "random_start": True, "restarts": 1}
 
 
-def domains(model: str, norm: str, group: str, test_size: int, aa_size: int):
+def domains(norm: str, group: str, test_size: int, aa_size: int, transfer_proxy: str | None):
     eps, _ = BUDGET[norm]
     if group in ("base", "all"):
         other = "L2" if norm == "Linf" else "Linf"
@@ -87,7 +119,8 @@ def domains(model: str, norm: str, group: str, test_size: int, aa_size: int):
         yield Domain("test", "clean", test_size)
         yield Domain("test", "fgsm" if norm == "Linf" else "fgm_l2", test_size, single)
         yield Domain("test", "pgd20_native", test_size, pgd(norm, 20))
-        yield Domain("test", "transfer_pgd20", test_size, pgd(norm, 20), PARTNERS[model])
+        if transfer_proxy is not None:
+            yield Domain("test", "transfer_pgd20", test_size, pgd(norm, 20), transfer_proxy)
         yield Domain("test", "cross_norm_pgd20", test_size, pgd(other, 20))
     if group in ("strong", "all"):
         yield Domain("test", "autoattack_native", aa_size,
@@ -163,19 +196,25 @@ def extract(model, source, dataset, ids, domain, device, batch_size):
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     sources = parser.add_mutually_exclusive_group(required=True)
-    sources.add_argument("--root", type=Path)
     sources.add_argument("--model-manifest", type=Path)
+    sources.add_argument("--root", type=Path, help="Read accepted paper-v1 inputs from a local archive")
     parser.add_argument("--data", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--device", default="cuda:0")
-    parser.add_argument("--models", nargs="+", choices=MODEL_IDS, default=MODEL_IDS)
+    parser.add_argument("--models", nargs="+", help="Model IDs to extract; defaults to all manifest entries")
     parser.add_argument("--group", choices=("base", "strong", "all"), default="base")
     parser.add_argument("--test-size", type=int, default=10000)
-    parser.add_argument("--aa-size", type=int, default=2000)
+    parser.add_argument("--aa-size", type=int,
+                        help="AutoAttack sample count; defaults to --test-size (paper v1: 2000)")
     parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--autoattack-site", type=Path)
     args = parser.parse_args()
-    if not (0 < args.aa_size <= args.test_size <= 10000 and args.batch_size > 0):
+    refs, paper_v1 = model_inputs(args.model_manifest) if args.model_manifest else (
+        archived_paper_inputs(args.root), True
+    )
+    default_aa_size = 2000 if paper_v1 else args.test_size
+    aa_size = default_aa_size if args.aa_size is None else args.aa_size
+    if not (0 < aa_size <= args.test_size <= 10000 and args.batch_size > 0):
         parser.error("Require 0 < aa-size <= test-size <= 10000 and positive batch size")
     if args.autoattack_site:
         sys.path.append(str(args.autoattack_site.resolve()))
@@ -187,7 +226,9 @@ def main() -> None:
     if device.type == "cuda":
         torch.backends.cudnn.allow_tf32 = False
         torch.backends.cuda.matmul.allow_tf32 = False
-    refs = model_inputs(args.root, args.model_manifest)
+    selected = args.models or (MODEL_IDS if paper_v1 else list(refs))
+    if missing := set(selected) - refs.keys():
+        parser.error(f"Unknown manifest model IDs: {', '.join(sorted(missing))}")
     train, test = (datasets.CIFAR10(args.data, train=part, transform=transforms.ToTensor())
                    for part in (True, False))
 
@@ -197,16 +238,17 @@ def main() -> None:
         network.load_state_dict(state["model_state_dict"], strict=True)
         return network.to(device).eval()
 
-    for model_id in args.models:
+    for model_id in selected:
         entry = refs[model_id]
         model = load(entry)
-        proxy = load(refs[PARTNERS[model_id]]) if args.group != "strong" else None
-        for domain in domains(model_id, entry.norm, args.group, args.test_size, args.aa_size):
-            ids = list(ValidationSplit.cifar10(seed=42).indices if domain.split == "val" else range(domain.n))
+        proxy = load(refs[entry.transfer_proxy]) if args.group != "strong" and entry.transfer_proxy else None
+        for domain in domains(entry.norm, args.group, args.test_size, aa_size, entry.transfer_proxy):
+            ids = list(ValidationSplit.cifar10(seed=entry.training_seed).indices
+                       if domain.split == "val" else range(domain.n))
             out = args.output / model_id / domain.split / domain.name
             data_path, meta_path = out / "values.pt", out / "manifest.json"
             meta = {"schema_version": 1, "model_id": model_id, "checkpoint_sha256": entry.checkpoint_sha256,
-                    "training_seed": 42, "split": domain.split, "domain": domain.name,
+                    "training_seed": entry.training_seed, "split": domain.split, "domain": domain.name,
                     "source_partition": "cifar10/train" if domain.split == "val" else "cifar10/test",
                     "attack_config": ({**domain.attack, "batch_size": args.batch_size}
                                       if domain.attack else None),
