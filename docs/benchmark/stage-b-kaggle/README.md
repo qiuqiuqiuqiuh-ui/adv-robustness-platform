@@ -19,3 +19,5 @@
 - [逐 seed 校准指标](calibration-per-run.csv)使用 15 个置信度分箱。以 `confidence − accuracy` 计算有符号校准差，其中 `accuracy` 来自校准探针，`formal_accuracy` 来自正式评测。两列在 36 条观测中的 6 条上有差异。
 
 CSV 中的准确率、置信度、校准误差和配对差值均以比例存储。曲线点与校准指标保留源评测报告的 SHA-256，公开表省略本地归档路径。
+
+[逐运行来源记录](run-provenance.json)提供实际训练分段的末轮、选中 checkpoint 的轮次与验证指标、checkpoint 和原始报告的 SHA-256。轮次从 1 开始，验证准确率以比例记录。该 JSON 是从已验收清单提取的公开摘要。读者可用公开 CSV 复算逐种子汇总与配对差，复跑完整训练和评测需要自备 CIFAR-10 与计算环境。

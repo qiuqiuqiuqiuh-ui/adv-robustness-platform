@@ -1,0 +1,148 @@
+{
+  "cohort": "stage-b-kaggle-linf",
+  "status": "PASS",
+  "training_commit": "9e14b6bd8482940d941a2a2aca7d6b2f1cc9b920",
+  "evaluation_commit": "9e14b6bd8482940d941a2a2aca7d6b2f1cc9b920",
+  "aggregation_commit": "d3c96ca11866c53f6adca48ed6bd664a4025303e",
+  "runtime": {
+    "gpu": "Tesla T4",
+    "torch": "2.11.0+cu130",
+    "torchvision": "0.26.0+cu130",
+    "cuda": "13.0"
+  },
+  "protocol": {
+    "test_samples": 10000,
+    "training_epochs": 100,
+    "validation_samples": 5000,
+    "model": "resnet18_cifar",
+    "norm": "Linf",
+    "epsilon": 0.03137254901960784,
+    "pgd_step_size": 0.00784313725490196,
+    "pgd_restarts": 1,
+    "evaluation_batch_size": 128,
+    "ece_bins": 15,
+    "autoattack_revision": "a39220048b3c9f2cca9a4d3a54604793c68eca7e"
+  },
+  "runs": [
+    {
+      "method": "erm",
+      "seed": 42,
+      "training_segment_ends": [
+        100
+      ],
+      "selected_epoch": 100,
+      "selection_metric": "val_clean_acc",
+      "validation_accuracy": 0.951,
+      "checkpoint_sha256": "763a3005315ad02d1268a089f06d8e1ef881c3561263c0e1935586a78287ff8d",
+      "report_sha256": "72ad8bca23b82367fbc2f49951c53c35ba83389460d5c586458f1fa0fc62ee9b"
+    },
+    {
+      "method": "erm",
+      "seed": 43,
+      "training_segment_ends": [
+        100
+      ],
+      "selected_epoch": 96,
+      "selection_metric": "val_clean_acc",
+      "validation_accuracy": 0.9536,
+      "checkpoint_sha256": "9205f52b5a9d035e6871ecadfea4e18e5f0b6c28b1cae1f9e730a526b2949ac4",
+      "report_sha256": "935b940f6a80cd7265e811a7ef85e7d9fffac2326e5f5d68efcd3421c0ffbd9d"
+    },
+    {
+      "method": "erm",
+      "seed": 44,
+      "training_segment_ends": [
+        100
+      ],
+      "selected_epoch": 92,
+      "selection_metric": "val_clean_acc",
+      "validation_accuracy": 0.9518,
+      "checkpoint_sha256": "8fc5b429812cdbb5359267f63d0826d1000ade4d876e6a78b40ccde5256bd7e3",
+      "report_sha256": "f3c156fb6810ad91c7ce644f8e4f9c29f367098dbcab71d07fd99bff0723b709"
+    },
+    {
+      "method": "pgd_at",
+      "seed": 42,
+      "training_segment_ends": [
+        40,
+        80,
+        100
+      ],
+      "selected_epoch": 65,
+      "selection_metric": "val_robust_acc",
+      "validation_accuracy": 0.4962,
+      "checkpoint_sha256": "d56b274843c58bd274ff02997558add6f645759082d7d852fd5766c8e88a12d1",
+      "report_sha256": "41f3a319e95f6d98bcd007bf9bf9c7b1b0d6916e8e206ac0ff7ee15713f19c8c"
+    },
+    {
+      "method": "pgd_at",
+      "seed": 43,
+      "training_segment_ends": [
+        35,
+        70,
+        100
+      ],
+      "selected_epoch": 77,
+      "selection_metric": "val_robust_acc",
+      "validation_accuracy": 0.5026,
+      "checkpoint_sha256": "3b6b435ba153d75192f708592ccf4d8345a1e7f31dab6f21352fac9835007daa",
+      "report_sha256": "c2f0b7a7ea6ef0f3396e44b20e1931b1af488414c82205b7ecbc976b0513f7ff"
+    },
+    {
+      "method": "pgd_at",
+      "seed": 44,
+      "training_segment_ends": [
+        35,
+        70,
+        100
+      ],
+      "selected_epoch": 70,
+      "selection_metric": "val_robust_acc",
+      "validation_accuracy": 0.4958,
+      "checkpoint_sha256": "236e341dc16bfe204b5df63424eab197bc6659682e87133b9b153c868ee6c15c",
+      "report_sha256": "553691e9278d402b1723041de168e3fdc1be67fb2214a6e6cb98da2eb908a7a1"
+    },
+    {
+      "method": "trades",
+      "seed": 42,
+      "training_segment_ends": [
+        40,
+        80,
+        100
+      ],
+      "selected_epoch": 94,
+      "selection_metric": "val_robust_acc",
+      "validation_accuracy": 0.5314,
+      "checkpoint_sha256": "1afa4d0a5ea1072ed9d6128dbb8add79a7ed09e35e1defa522f05c48a7ec750e",
+      "report_sha256": "a51c766da350c58abf3277001de495223f78ab888fbad509b11ea956c8571874"
+    },
+    {
+      "method": "trades",
+      "seed": 43,
+      "training_segment_ends": [
+        35,
+        70,
+        100
+      ],
+      "selected_epoch": 98,
+      "selection_metric": "val_robust_acc",
+      "validation_accuracy": 0.5376,
+      "checkpoint_sha256": "8a29b8b13436e91f18e7585ff86468ed0f80e83a10925a5528e2d583f83798c9",
+      "report_sha256": "06fdd588a94500c67759adfe79fb3b6cd5d6097c54b56ff0bb5dd293ae5b848d"
+    },
+    {
+      "method": "trades",
+      "seed": 44,
+      "training_segment_ends": [
+        35,
+        70,
+        100
+      ],
+      "selected_epoch": 86,
+      "selection_metric": "val_robust_acc",
+      "validation_accuracy": 0.5304,
+      "checkpoint_sha256": "93d0d4058650cb346a7753cfad452195e21130947a14973755c76d76d10746e2",
+      "report_sha256": "35e8484e5c63d38600eb6c25e56f61d926e1670c2f1e87689a0007c85021ad1a"
+    }
+  ]
+}
