@@ -1,6 +1,12 @@
 # 深度学习模型对抗鲁棒性评测与防御平台
 
-本项目评测 CIFAR-10 图像分类模型在原始像素扰动下的表现。支持 Standard ERM、PGD-AT、TRADES，提供 FGSM、PGD-20 和 AutoAttack 基准、断点续训、实验报告和跨模型汇总。
+本项目提供 CIFAR-10 图像分类模型的训练、对抗鲁棒性评测及结果汇总工具。可以在 CPU 上跑通流程，在 GPU 上比较 ERM、PGD-AT 与 TRADES，也可以用自己的实验报告做多种子配对比较。
+
+Train and evaluate CIFAR-10 classifiers with ERM, PGD-AT and TRADES, compare matched seeds, and audit evaluation reports. For a first run, see [CPU quickstart](#cpu-快速开始) or the [Colab and Kaggle notebooks](notebooks/README.md).
+
+- **看结果** · [Stage B Kaggle T4 同环境基准](docs/benchmark/stage-b-kaggle/)包含九组训练、10,000 张官方测试图像的逐种子结果、配对统计、扰动预算曲线和校准指标。
+- **跑流程** · [CPU 快速开始](#cpu-快速开始)使用合成样本，无需下载 CIFAR-10 或获取训练权重。
+- **做比较** · [同环境聚合指南](docs/benchmark/stage-b-runtime-lineage.md)说明如何组织自己的运行记录、审计权重与报告并生成配对表。
 
 ```mermaid
 flowchart LR
@@ -13,22 +19,38 @@ flowchart LR
     R --> A["比较表与退化曲线"]
 ```
 
-## 本地验证
+## CPU 快速开始
 
-在仓库根目录使用 PowerShell 7。已有项目虚拟环境时直接使用其解释器。
+要求 Python 3.10+。克隆公开仓库后，在仓库根目录执行。下面固定 CPU 版 PyTorch 2.6.0 与 torchvision 0.21.0，与 CI 的测试依赖一致。
 
-```powershell
-python -m venv ".venv"
-$projectPython = ".\.venv\Scripts\python.exe"
-& $projectPython -m pip install --index-url "https://download.pytorch.org/whl/cpu" "torch==2.6.0" "torchvision==0.21.0"
-& $projectPython -m pip install -r "requirements.txt" -e .
-& $projectPython -m ruff check .
-& $projectPython -m pytest -v
-& $projectPython "scripts/train.py" --config "configs/smoke_cpu.yaml"
-& $projectPython "scripts/evaluate.py" --config "configs/smoke_cpu.yaml"
+```bash
+python -m venv .venv
+# Linux / macOS
+source .venv/bin/activate
 ```
 
-烟雾评测使用独立的合成样本，默认在 `outputs/` 写入模型、日志与报告。Colab 运行时使用 `python -m pip install -r requirements-colab.txt` 和 `python -m pip install -e . --no-deps`，复用运行时提供的 PyTorch。
+Windows PowerShell 7 可用 `..venvScriptsActivate.ps1` 激活环境，也可直接用 `..venvScriptspython.exe` 替换下列命令中的 `python`。
+
+```bash
+python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==2.6.0" "torchvision==0.21.0"
+python -m pip install -r requirements.txt -e .
+python scripts/train.py --config configs/smoke_cpu.yaml
+python scripts/evaluate.py --config configs/smoke_cpu.yaml
+```
+
+模型、日志和评测报告默认写入 `outputs/`。合成样本用于验证训练、保存权重和读取报告的流程。运行 `python -m ruff check .` 和 `python -m pytest` 可核验本地安装。
+
+## 可复用工具
+
+| 任务 | 入口 |
+| --- | --- |
+| 训练并从上次完成的轮次续跑 | [train.py](scripts/train.py) · [实验配置](configs/) |
+| 对自己的 CIFAR-10 权重做评测、输出诊断并按 batch 续评 | [evaluate.py](scripts/evaluate.py) · [评测说明](src/adv_platform/evaluation/README.md) |
+| 评测 RobustBench 权重或测量模型之间的迁移表现 | [evaluate_external.py](scripts/evaluate_external.py) · [evaluate_transfer.py](scripts/evaluate_transfer.py) · [对应配置](configs/stage_b/) |
+| 聚合逐种子结果、计算配对差异或评估 EMA、L2 消融 | [aggregate_multiseed.py](scripts/aggregate_multiseed.py) · [清单示例](docs/benchmark/stage-b-runtime-lineage.md) · [消融用法](src/adv_platform/evaluation/README.md#阶段-b-消融与双范数协议) |
+| 缓存逐样本 logits、标签和预测结果，开展校准分析 | [extract_calibration_cache.py](scripts/extract_calibration_cache.py) · [缓存用法](#cifar-10-校准缓存) |
+
+从仓库根目录运行相应脚本并加 `--help` 查看参数。使用启用了 AutoAttack 的配置前，执行 `python -m pip install -r requirements-autoattack.txt`。
 
 ## 公共接口
 
@@ -42,9 +64,9 @@ $projectPython = ".\.venv\Scripts\python.exe"
 | `utils/checkpoint.py` | Checkpoint 保存已完成的 epoch、模型/优化器/调度器状态、可选 scaler、验证集最佳鲁棒准确率、随机状态与元数据。基础 I/O 使用同目录临时文件与原子替换，文件读取使用 weights-only 模式。 |
 | `scripts/` | `train.py` 与 `evaluate.py` 共享 `--config`、`--data-dir`、`--checkpoint-dir`、`--log-dir`、`--report-dir`、`--resume`、`--device`、`--seed`。CLI 覆盖 YAML，路径相对于命令的工作目录。烟雾评测默认加载 `latest.pt`，也可用 `--resume` 指定文件。 |
 
-## Colab 正式基准
+## GPU 训练和评测
 
-在 Colab 打开 [colab_runner.ipynb](notebooks/colab_runner.ipynb)，选择 GPU，并授予该 Notebook 读取只读的 `GITHUB_TOKEN`。三次运行使用同一个 `COMMIT_SHA` 和各自的 `EXP_ID`。依次完成 ERM、PGD-AT 和 TRADES。
+打开 [Colab 或 Kaggle 的运行说明](notebooks/README.md)，选择 GPU 运行时并使用平台自带的 PyTorch、torchvision 和 CUDA。公开仓库的 Notebook 默认匿名获取源码。以下三种配置都使用 CIFAR-10 ResNet-18。对比时固定 `COMMIT_SHA`，用不同的 `EXP_ID` 保存各方法及 seed 的结果。
 
 | 方法 | `CONFIG` | `EXP_ID` | 最终评测权重 |
 | --- | --- | --- | --- |
@@ -65,7 +87,7 @@ $projectPython = ".\.venv\Scripts\python.exe"
 不兼容环境或损坏断点会报错。使用固定顺序、无随机增强的测试集，保留同一断点路径，
 不要同时启动多个写入该路径的评测。Colab 的断点路径须位于已挂载的 Google Drive。
 
-三份报告齐备后，将 Drive 的 `reports/` 目录路径传给汇总 CLI。以下命令从仓库根目录执行。Colab 的 Drive 路径为 `/content/drive/MyDrive/adv-robustness-exp/reports`。
+同一 seed 的三个方法均评测完成后，可把包含各方法报告的目录传给汇总 CLI。以下命令从仓库根目录执行。Colab 的 Drive 路径为 `/content/drive/MyDrive/adv-robustness-exp/reports`。多个 seed 的结果可用 [Stage B 清单](docs/benchmark/stage-b-runtime-lineage.md)聚合。
 
 ```powershell
 python "scripts/aggregate_results.py" --reports-dir "reports" --output-dir "outputs/cifar10-benchmark" --expected-samples 10000
@@ -95,13 +117,23 @@ python scripts/extract_calibration_cache.py --model-manifest models.json --data 
 ## 目录
 
 - `src/adv_platform/` 维护模型、数据、训练与评测契约及工具。
-- `configs/` 提供 CPU 烟雾配置和三组 CIFAR-10 实验配置。
-- `scripts/` 提供三个 CLI 入口：`train.py`、`evaluate.py`、`aggregate_results.py`。
-- `notebooks/` 提供 Colab 运行入口。
+- `configs/` 提供 CPU 烟雾配置、CIFAR-10 基线以及 Stage B 的 EMA、L2、TRADES β、RobustBench 和迁移评测配置。
+- `scripts/` 提供训练、评测、校准缓存、迁移评测和基准汇总命令。
+- `notebooks/` 提供 Colab 和 Kaggle 运行入口。
 - `tests/` 包含无需下载 CIFAR-10 的 CPU 测试。
 - `docs/benchmark/` 保存正式基准的汇总表和 PGD-20 曲线。
 
 ## CIFAR-10 基准结果
+
+### Stage B · Kaggle T4 同环境九组
+
+ERM、PGD-AT 和 TRADES 分别使用 seed 42、43、44。训练与评测均使用 Tesla T4、PyTorch `2.11.0+cu130`、torchvision `0.26.0+cu130`、CUDA 13.0，源码提交为 `9e14b6bd8482`。每组在验证集选模后，统一在 CIFAR-10 官方测试集的 10,000 张图像上评测。
+
+在 L∞ ε = 8/255 下，TRADES 的 AutoAttack 平均准确率为 48.21%，PGD-AT 为 43.80%。按 seed 配对计算，TRADES 高出 4.41 ± 1.03 个百分点（均值 ± 样本标准差，三对）。复用这个协议时，应记录每个分段的实际环境，并在同 seed、同测试口径下比较。
+
+[九组基准、配对表和曲线](docs/benchmark/stage-b-kaggle/) · [逐运行来源记录](docs/benchmark/stage-b-kaggle/run-provenance.json)
+
+### 历史基准 · Colab 单 seed
 
 三组 CIFAR-10 ResNet-18 实验均使用官方测试集的 10,000 张图像，固定提交 `fe4c18d613d173e8eb71de5657168249ce5182ca` 和 seed 42。表中的三种攻击采用像素空间 L∞ 预算 `ε = 8/255`。
 
@@ -119,10 +151,8 @@ python scripts/extract_calibration_cache.py --model-manifest models.json --data 
 
 训练均完成 100 轮。按从 1 开始的轮次计数，ERM 用第 99 轮的 `best_clean.pt`（验证集 Clean 准确率 94.90%），PGD-AT 和 TRADES 分别用第 66、92 轮的 `best_robust.pt`（验证集 PGD-10 鲁棒准确率 50.38%、53.06%）。
 
-Google Drive 报告目录依次为 `reports/cifar10_erm`、`reports/cifar10_pgd_at` 和 `reports/cifar10_trades`。实测使用 PyTorch `2.14.1+cu130`、CUDA 13.0 和 AutoAttack 固定提交 `a39220048b3c9f2cca9a4d3a54604793c68eca7e`。ERM 在 T4 上完成训练和评测。PGD-AT 在 T4 上完成前 24 轮，在 A100 上续训和评测。TRADES 在 A100 上完成训练和评测。
+Google Drive 报告目录依次为 `reports/cifar10_erm`、`reports/cifar10_pgd_at` 和 `reports/cifar10_trades`。三份评测报告记录 PyTorch `2.14.1+cu130`、CUDA 13.0 和 AutoAttack 固定提交 `a39220048b3c9f2cca9a4d3a54604793c68eca7e`。ERM 在 Tesla T4 训练和评测。PGD-AT 在 Tesla T4 完成第 1–24 轮，在 NVIDIA A100-SXM4-80GB 完成第 25–100 轮及评测。TRADES 在 NVIDIA A100-SXM4-80GB 训练和评测。
 
 [汇总表 Markdown](docs/benchmark/comparison_table.md) · [汇总表 CSV](docs/benchmark/comparison_table.csv)
 
 [训练动态、校准与对抗样例](docs/benchmark/analysis.md)
-
-[Stage B Kaggle T4 同环境九组基准](docs/benchmark/stage-b-kaggle/)
