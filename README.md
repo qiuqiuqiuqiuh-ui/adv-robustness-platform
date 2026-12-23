@@ -124,3 +124,5 @@ Google Drive 报告目录依次为 `reports/cifar10_erm`、`reports/cifar10_pgd_
 [汇总表 Markdown](docs/benchmark/comparison_table.md) · [汇总表 CSV](docs/benchmark/comparison_table.csv)
 
 [训练动态、校准与对抗样例](docs/benchmark/analysis.md)
+
+[Stage B Kaggle T4 同环境九组基准](docs/benchmark/stage-b-kaggle/)
